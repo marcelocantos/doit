@@ -96,7 +96,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "%s\n", msg)
 	})
 
-	srv := server.NewMCPServer("doit", version, server.WithElicitation())
+	srv := server.NewMCPServer("doit", version, server.WithElicitation(), server.WithRecovery())
 	mcptools.Register(srv, eng)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

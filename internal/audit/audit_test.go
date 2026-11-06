@@ -4,6 +4,7 @@
 package audit
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,6 +111,42 @@ func TestVerifyDetectsSequenceGap(t *testing.T) {
 
 	if err := Verify(path); err == nil {
 		t.Fatal("expected verify to detect sequence gap")
+	}
+}
+
+func TestVerifyShortOrMalformedHashReportsTamper(t *testing.T) {
+	genesis := genesisHash()
+	full := strings.Repeat("ab", 32) // 64 hex chars, not the real chain hash
+	cases := []struct {
+		name string
+		prev string
+		hash string
+	}{
+		{name: "empty hash", prev: genesis, hash: ""},
+		{name: "empty prev_hash", prev: "", hash: full},
+		{name: "short hash", prev: genesis, hash: "abc"},
+		{name: "short prev_hash", prev: "x", hash: full},
+		{name: "truncated hash", prev: genesis, hash: genesis[:8]},
+		{name: "truncated prev_hash", prev: genesis[:15], hash: full},
+		{name: "non-hex hash", prev: genesis, hash: strings.Repeat("zz", 32)},
+		{name: "non-hex short hash", prev: genesis, hash: "not-hex!"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.jsonl")
+			line := fmt.Sprintf(
+				`{"seq":1,"ts":"2026-01-01T00:00:00Z","prev_hash":%q,"pipeline":"x","exit_code":0,"duration_ms":0,"cwd":"/tmp","hash":%q}`+"\n",
+				tc.prev, tc.hash,
+			)
+			if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := Verify(path)
+			if err == nil {
+				t.Fatal("expected verify to report tamper")
+			}
+		})
 	}
 }
 

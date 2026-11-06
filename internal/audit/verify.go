@@ -36,15 +36,16 @@ func Verify(path string) error {
 			return fmt.Errorf("line %d: sequence gap: expected %d, got %d", i+1, prevSeq+1, entry.Seq)
 		}
 
-		// Check prev_hash chain.
+		// Check prev_hash chain. Hash fields come from the log file and may be
+		// empty, truncated, or non-hex; never slice them to a fixed width.
 		if entry.PrevHash != expectedPrev {
-			return fmt.Errorf("line %d: prev_hash mismatch: expected %s, got %s", i+1, expectedPrev[:16]+"...", entry.PrevHash[:16]+"...")
+			return fmt.Errorf("line %d: prev_hash mismatch: expected %s, got %s", i+1, hashPrefix(expectedPrev), hashPrefix(entry.PrevHash))
 		}
 
 		// Recompute and check hash.
 		computed := computeHash(entry)
 		if entry.Hash != computed {
-			return fmt.Errorf("line %d: hash mismatch: expected %s, got %s", i+1, computed[:16]+"...", entry.Hash[:16]+"...")
+			return fmt.Errorf("line %d: hash mismatch: expected %s, got %s", i+1, hashPrefix(computed), hashPrefix(entry.Hash))
 		}
 
 		expectedPrev = entry.Hash
@@ -52,6 +53,20 @@ func Verify(path string) error {
 	}
 
 	return nil
+}
+
+// hashPrefixLen is how many characters of a hash to include in a mismatch
+// error. Untrusted log fields are often shorter than this.
+const hashPrefixLen = 16
+
+func hashPrefix(s string) string {
+	if len(s) > hashPrefixLen {
+		return s[:hashPrefixLen] + "..."
+	}
+	if s == "" {
+		return "(empty)"
+	}
+	return s
 }
 
 // Tail returns the last n entries from the audit log.
