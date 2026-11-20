@@ -6,8 +6,6 @@ package mcptools
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -111,41 +109,19 @@ func TestIntegration_DryRun_Deny(t *testing.T) {
 	}
 }
 
-func TestIntegration_Execute_ReadOnly(t *testing.T) {
+func TestIntegration_Execute_ReadOnlyRequiresApproval(t *testing.T) {
 	c := newMCPClient(t)
-	ctx := context.Background()
-
-	// Create a temp file to cat.
-	dir := t.TempDir()
-	testFile := filepath.Join(dir, "hello.txt")
-	os.WriteFile(testFile, []byte("hello doit\n"), 0644)
-
-	result, err := c.CallTool(ctx, mcp.CallToolRequest{
+	result, err := c.CallTool(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
-			Name: "doit_execute",
-			Arguments: map[string]any{
-				"command": "cat " + testFile,
-			},
+			Name:      "doit_execute",
+			Arguments: map[string]any{"command": "cat hello.txt", "cwd": t.TempDir()},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CallTool: %v", err)
 	}
-	if result.IsError {
-		t.Errorf("expected success, got error")
-	}
-
-	text := extractText(t, result)
-	var resp map[string]any
-	if err := json.Unmarshal([]byte(text), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if code, _ := resp["exit_code"].(float64); code != 0 {
-		t.Errorf("expected exit_code 0, got %v", resp["exit_code"])
-	}
-	stdout, _ := resp["stdout"].(string)
-	if !strings.Contains(stdout, "hello doit") {
-		t.Errorf("expected 'hello doit' in stdout, got: %q", stdout)
+	if !result.IsError || !strings.Contains(extractText(t, result), "Approval unavailable") {
+		t.Fatalf("want approval to be required, got %s", extractText(t, result))
 	}
 }
 

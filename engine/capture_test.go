@@ -13,6 +13,7 @@ import (
 
 	"github.com/marcelocantos/doit/internal/audit"
 	"github.com/marcelocantos/doit/internal/cap"
+	"github.com/marcelocantos/doit/internal/policy"
 )
 
 // lastAuditEntry reads the final JSON line from the audit log at path.
@@ -42,6 +43,7 @@ func newTestEngineWithCapture(t *testing.T, auditExtra string) (*Engine, string)
 	if err != nil {
 		t.Fatalf("newTestEngineWithCapture: %v", err)
 	}
+	eng.policyL3 = policy.NewLevel3(&mockSessionPrompter{})
 	return eng, auditPath
 }
 
@@ -217,8 +219,8 @@ type mockRedactCap struct{}
 
 var _ cap.Capability = (*mockRedactCap)(nil)
 
-func (m *mockRedactCap) Name() string              { return "mock-redact" }
-func (m *mockRedactCap) Description() string       { return "mock redact cap for testing" }
-func (m *mockRedactCap) Tier() cap.Tier            { return cap.TierRead }
-func (m *mockRedactCap) Validate([]string) error   { return nil }
-func (m *mockRedactCap) RedactOutput() bool        { return true }
+func (m *mockRedactCap) Name() string            { return "mock-redact" }
+func (m *mockRedactCap) Description() string     { return "mock redact cap for testing" }
+func (m *mockRedactCap) Tier() cap.Tier          { return cap.TierRead }
+func (m *mockRedactCap) Validate([]string) error { return nil }
+func (m *mockRedactCap) RedactOutput() bool      { return true }

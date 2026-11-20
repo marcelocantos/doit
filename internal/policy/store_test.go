@@ -4,10 +4,41 @@
 package policy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
+
+func TestAppendEntriesConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "learned-policy.yaml")
+	const updates = 32
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for i := 0; i < updates; i++ {
+		workers.Go(func() {
+			<-start
+			entry := makeEntry(fmt.Sprintf("fixture-%d", i), "fixture")
+			if added, err := AppendEntries(path, []PolicyEntry{entry}); err != nil || added != 1 {
+				t.Errorf("append %s: added=%d err=%v", entry.ID, added, err)
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+	entries, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		ids[entry.ID] = true
+	}
+	if len(ids) != updates || len(entries) != updates {
+		t.Fatalf("persisted %d entries with %d distinct IDs, want %d", len(entries), len(ids), updates)
+	}
+}
 
 func TestLoadStoreMissingFile(t *testing.T) {
 	entries, err := LoadStore("/nonexistent/path/learned-policy.yaml")

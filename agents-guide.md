@@ -75,6 +75,7 @@ interface for command execution.
 |---|---|
 | `doit_audit_verify` | Verify audit log hash chain integrity |
 | `doit_audit_tail` | Show recent audit log entries |
+| `doit_audit_rotate` | Archive the audit log now; the new file continues the chain |
 | `doit_audit_query` | Query the audit log with filters for postmortem analysis |
 
 ### Deployment and context
@@ -82,7 +83,7 @@ interface for command execution.
 | Tool | Purpose |
 |---|---|
 | `doit_check_config` | Verify deployment config against the threat-model safety contract (every load-bearing setting reported with its safety-model interpretation; weakened-from-default settings flagged distinctly from informational items) |
-| `doit_repo_read` | Read an allowlisted project file (`.gitignore`, `Makefile`, `go.mod`, `package.json`, `Cargo.toml`, `pyproject.toml`, `CLAUDE.md`, `.doit/config.yaml`) for claim verification during L3 reasoning |
+| `doit_repo_read` | Read an allowlisted project file (`.gitignore`, `Makefile`, `go.mod`, `package.json`, `Cargo.toml`, `pyproject.toml`, `CLAUDE.md`, `AGENTS.md`, `.doit/config.yaml`) for claim verification during L3 reasoning |
 
 ## Work sessions
 
@@ -215,13 +216,33 @@ The gate does **not** fire for:
 - Pipelines (`bash foo.sh | cat`), compound commands (`… && …`, `… ; …`),
   redirects (`> out`), subshells, command substitution, or any form
   that contains shell metacharacters. These fall through to normal L1/L2/L3.
-- Inline interpreter invocations like `bash -c "…"` — there is no file to
-  hash, so the normal policy chain evaluates the outer `bash -c` instead.
+- Inline interpreter invocations like `bash -c "…"` are refused, as are
+  other interpreter options that take an argument or change where
+  commands come from (`-s`, `-i`, `-o`, `-O`, long options). doit
+  already runs every command with `sh -c`: send the inner command
+  itself, so policy sees it. For syntax `sh` lacks, write a script file.
 - Non-shell interpreters (`python script.py`, `node app.js`). These may
   share the mechanism in a future iteration; for now they are evaluated
   by the normal policy chain.
 
+### Arguments
+
+A gated script gets its arguments from doit directly, not from a shell,
+so a word the shell would expand is refused before approval: a leading
+`~`, a glob (`*`, `?`, `[`), a brace (`{a,b}`), a leading `#`, or `$`
+or a backquote inside double quotes. Write the value out (a full path
+instead of `~/out`, the file names instead of `*.txt`), or quote the
+word if you mean it literally. Quotes and backslashes otherwise work as
+in `sh`.
+
 ### Trust model
+
+doit runs the bytes it hashed, not the file: the interpreter gets them
+as `-c <bytes>`, with `$0` set to the script path as you wrote it, so
+`dirname "$0"` still finds sibling files. bash leaves `BASH_SOURCE`
+empty in that mode, so a script that mentions `BASH_SOURCE` is refused
+before approval; use `$0`. Scripts over 128 KiB, containing NUL bytes,
+or starting with `-` or `+` are refused.
 
 Hash approval is **blanket trust for a specific byte sequence**. When
 you approve `foo.sh`, you are authorising every command the script
@@ -240,6 +261,24 @@ mediated by doit. Read the preview carefully before approving.
 - Approvals are keyed by hash alone — they apply across any path or
   project where the identical content appears.
 
+What an approval does **not** cover. doit approves and runs the
+script's own bytes; everything else the run depends on is outside it:
+
+- **Files the script sources or runs** (`. ./lib.sh`, `source`, other
+  scripts and programs it calls), and anything it reads at run time,
+  including its own path (`exec "$0"`, `cat "$0"`).
+- **The interpreter.** `bash`, `sh` or `zsh` written without a path is
+  whichever one comes first on doit's `PATH`; a shebang's interpreter is
+  whatever is installed at that path. A different `bash` earlier on
+  `PATH` runs instead of the one you expect.
+- **The interpreter's start-up files.** zsh reads `/etc/zshenv` and
+  `~/.zshenv` (or `$ZDOTDIR/.zshenv`) before every script; bash reads
+  the file named by `BASH_ENV` when that is set in doit's environment.
+  macOS `sh` reads neither when running a script.
+- **Arguments and environment.** Approval is by content: later runs of
+  the same bytes with other arguments are not asked again. Each run's
+  arguments are recorded in the audit log (`script_args`).
+
 ### Managing approvals
 
 Approvals are stored at `~/.config/doit/script-approvals.yaml`. Use
@@ -251,6 +290,14 @@ an entry. Revocation is also audited.
 All invocations are logged to a tamper-evident audit trail (SHA-256 hash
 chain). Use `doit_audit_verify` to check integrity and `doit_audit_tail`
 to view recent entries.
+
+A command whose record cannot be written does not run: the result says
+`not run` and carries `audit_error`. Report it to the user rather than
+working around it; the log may have been moved, truncated or edited. If
+`audit_error` appears with `exit_code` 0, the command ran and succeeded
+but its record is missing: do not run it again. To start a new log file,
+use `doit_audit_rotate`; never move or truncate the log yourself, which
+doit treats as tampering.
 
 ### Postmortem queries with `doit_audit_query`
 

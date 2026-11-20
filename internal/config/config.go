@@ -29,8 +29,8 @@ type PolicyConfig struct {
 	Level2Enabled              bool     `yaml:"level2_enabled"`
 	Level2Path                 string   `yaml:"level2_path,omitempty"`
 	Level3Enabled              bool     `yaml:"level3_enabled"`
-	Level3FastModel            string   `yaml:"level3_fast_model,omitempty"`            // fast triage model (default: sonnet)
-	Level3Model                string   `yaml:"level3_model,omitempty"`                 // deep reasoning model (default: opus)
+	Level3FastModel            string   `yaml:"level3_fast_model,omitempty"` // fast triage model (default: sonnet)
+	Level3Model                string   `yaml:"level3_model,omitempty"`      // deep reasoning model (default: opus)
 	Level3Timeout              string   `yaml:"level3_timeout,omitempty"`
 	StarlarkRulesDir           string   `yaml:"starlark_rules_dir,omitempty"`
 	AcknowledgedSiblingServers []string `yaml:"acknowledged_sibling_servers,omitempty"` // suppresses startup warning per server
@@ -185,8 +185,21 @@ func ProjectConfigPath(projectRoot string) string {
 // LoadProject loads a project-level config from the given project root.
 // Returns nil (not an error) if no .doit/config.yaml exists.
 func LoadProject(projectRoot string) (*Config, error) {
-	path := ProjectConfigPath(projectRoot)
-	data, err := os.ReadFile(path)
+	root, err := os.OpenRoot(projectRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open project directory: %w", err)
+	}
+	defer root.Close()
+	return LoadProjectFromRoot(root)
+}
+
+// LoadProjectFromRoot loads the project configuration within a pinned directory.
+func LoadProjectFromRoot(root *os.Root) (*Config, error) {
+	path := ProjectConfigPath(root.Name())
+	data, err := root.ReadFile(ProjectConfigPath(""))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

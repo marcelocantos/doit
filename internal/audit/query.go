@@ -29,8 +29,8 @@ type Filter struct {
 }
 
 // Query reads the audit log at path and returns entries matching f. If f is
-// nil, all entries are returned. If the file does not exist, nil, nil is
-// returned.
+// nil, all entries are returned. Malformed entries are skipped and reported
+// alongside any results. A missing log returns nil, nil.
 //
 // v1 implementation note: reads the entire file into memory and filters.
 // The audit log is capped at max_size_mb (default 100 MB) so this is
@@ -47,9 +47,11 @@ func Query(path string, f *Filter) ([]Entry, error) {
 
 	lines := splitLines(data)
 	var entries []Entry
+	var skipped int
 	for _, line := range lines {
 		var entry Entry
 		if err := json.Unmarshal(line, &entry); err != nil {
+			skipped++
 			continue
 		}
 		if f == nil || matches(entry, f) {
@@ -63,12 +65,11 @@ func Query(path string, f *Filter) ([]Entry, error) {
 		entries = entries[len(entries)-f.Limit:]
 	}
 
-	return entries, nil
+	return entries, malformedEntries(skipped)
 }
 
 // QueryLatest returns the single most recent entry matching f, or nil if none
-// match. The filter's Limit field is ignored — this always returns at most
-// one entry.
+// match. It reports malformed rows encountered while looking for the match.
 func QueryLatest(path string, f *Filter) (*Entry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -80,16 +81,18 @@ func QueryLatest(path string, f *Filter) (*Entry, error) {
 
 	lines := splitLines(data)
 	// Walk backwards to find the latest matching entry.
+	var skipped int
 	for i := len(lines) - 1; i >= 0; i-- {
 		var entry Entry
 		if err := json.Unmarshal(lines[i], &entry); err != nil {
+			skipped++
 			continue
 		}
 		if f == nil || matches(entry, f) {
-			return &entry, nil
+			return &entry, malformedEntries(skipped)
 		}
 	}
-	return nil, nil
+	return nil, malformedEntries(skipped)
 }
 
 func matches(e Entry, f *Filter) bool {

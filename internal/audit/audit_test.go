@@ -4,6 +4,7 @@
 package audit
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -200,51 +201,55 @@ func TestLoggerResumesChain(t *testing.T) {
 	}
 }
 
-func TestLoggerSizeLimit(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "audit.jsonl")
-
-	// Use a very small max size to trigger the limit quickly.
-	// We set sizeCheckInterval to 1 implicitly by using a tiny limit and
-	// writing enough entries that the check fires on the first interval.
-	// Since sizeCheckInterval=100, we write 101 entries to trigger the check,
-	// but that is expensive. Instead we write 1 entry, then manually stat the
-	// file after writes to confirm the limit was enforced. We use a max of 1
-	// byte so even the first real check sees it exceeded.
-	logger, err := NewLogger(path, 1) // 1 byte max
+func TestLoggerFailedWritePreservesChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := NewLogger(path, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Write 100 entries to hit the first size check at writesSince==100.
-	for i := 0; i < sizeCheckInterval; i++ {
-		_, _ = logger.Log("test", []string{"cat"}, []string{"read"}, 0, "", time.Millisecond, "/tmp", false, nil)
+	write := func() (uint64, error) {
+		return logger.Log("fixture", nil, nil, 0, "", 0, "", false, nil)
 	}
+	if _, err := write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	seq, writeErr := write()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seq != 0 || !errors.Is(writeErr, os.ErrPermission) {
+		t.Fatalf("expected failed write, got seq=%d, err=%v", seq, writeErr)
+	}
+	if next, err := write(); err != nil || next != 2 {
+		t.Errorf("second persisted entry got seq=%d, err=%v", next, err)
+	}
+	if err := Verify(path); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	// Get file size after 100 writes (before the size check fires).
-	info, err := os.Stat(path)
+func TestLoggerResyncsAfterAnotherWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	first, err := NewLogger(path, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sizeAfter100 := info.Size()
-
-	// Write one more entry — this triggers the size check (writesSince resets),
-	// which should set sizeLimitHit=true for future writes.
-	_, _ = logger.Log("trigger", []string{"cat"}, []string{"read"}, 0, "", time.Millisecond, "/tmp", false, nil)
-
-	// Further writes should be skipped.
-	_, _ = logger.Log("skipped", []string{"cat"}, []string{"read"}, 0, "", time.Millisecond, "/tmp", false, nil)
-	_, _ = logger.Log("skipped2", []string{"cat"}, []string{"read"}, 0, "", time.Millisecond, "/tmp", false, nil)
-
-	infoAfter, err := os.Stat(path)
+	second, err := NewLogger(path, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// File should not have grown significantly after the limit was hit.
-	// (One trigger entry may have been written before sizeLimitHit was set.)
-	if infoAfter.Size() > sizeAfter100+4096 {
-		t.Errorf("file grew unexpectedly after size limit: %d -> %d", sizeAfter100, infoAfter.Size())
+	for i, logger := range []*Logger{first, second, first} {
+		// Exercise the bounded tail reader with a line spanning multiple blocks.
+		seq, err := logger.Log(strings.Repeat("x", 8192), nil, nil, 0, "", 0, "", false, nil)
+		if err != nil || seq != uint64(i+1) {
+			t.Fatalf("append %d: expected next sequence, got %d, %v", i+1, seq, err)
+		}
+	}
+	if err := Verify(path); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -270,8 +275,17 @@ func TestTailMalformedEntries(t *testing.T) {
 	_, _ = f.WriteString("{not valid json}\n")
 	f.Close()
 
-	// Write one more valid entry.
-	_, _ = logger.Log("after", []string{"cat"}, []string{"read"}, 0, "", time.Millisecond, "/tmp", false, nil)
+	// Writers must refuse to extend a corrupt tail.
+	if _, err := logger.Log("after", nil, nil, 0, "", 0, "", false, nil); err == nil {
+		t.Fatal("append unexpectedly succeeded after a malformed tail")
+	}
+	fresh, err := NewLogger(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Check(); err == nil {
+		t.Fatal("new logger accepted a malformed tail")
+	}
 
 	entries, err := Tail(path, 10)
 	if err == nil {
@@ -281,8 +295,8 @@ func TestTailMalformedEntries(t *testing.T) {
 		t.Errorf("expected 'skipped' in error, got: %v", err)
 	}
 	// Should still return the valid entries.
-	if len(entries) != 4 {
-		t.Errorf("expected 4 valid entries, got %d", len(entries))
+	if len(entries) != 3 {
+		t.Errorf("expected 3 valid entries, got %d", len(entries))
 	}
 }
 

@@ -6,6 +6,7 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/marcelocantos/doit/internal/rules"
@@ -221,17 +222,25 @@ func isCatastrophicPath(path string) bool {
 	return false
 }
 
+// isRecursiveLongOption reports whether arg selects GNU rm's recursive
+// mode. getopt_long accepts any unambiguous prefix, and no other rm long
+// option starts with "r", so "--r", "--rec" and "--recursive" all do.
+func isRecursiveLongOption(arg string) bool {
+	return len(arg) >= len("--r") && strings.HasPrefix("--recursive", arg)
+}
+
 // checkRmCatastrophic blocks recursive removal of root, home, current
 // directory, blacklisted system paths, globs, and other-user home dirs.
 // Parses the raw command string — only matches when the command starts
-// with "rm" and has -r/-R.
+// with "rm" and has a short or long recursive flag.
 func checkRmCatastrophic(req *Request) *Result {
 	parts := strings.Fields(req.Command)
-	if len(parts) == 0 || parts[0] != "rm" {
+	// rm by path (/bin/rm) is the same program.
+	if len(parts) == 0 || filepath.Base(parts[0]) != "rm" {
 		return nil
 	}
 	args := parts[1:]
-	if !HasAnyFlag(args, "-r", "-R") {
+	if !HasAnyFlag(args, "-r", "-R") && !slices.ContainsFunc(args, isRecursiveLongOption) {
 		return nil
 	}
 	deny := func(arg, reason string) *Result {

@@ -120,7 +120,7 @@ func Discover(projectRoot string) *ProjectContext {
 	}
 
 	// Read CLAUDE.md for doit-relevant hints.
-	if content, err := os.ReadFile(filepath.Join(projectRoot, "CLAUDE.md")); err == nil {
+	if content, err := ReadRepoFile(projectRoot, "CLAUDE.md"); err == nil {
 		ctx.CLAUDEMDContent = string(content)
 	}
 

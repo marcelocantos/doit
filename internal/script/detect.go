@@ -14,10 +14,13 @@
 package script
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Invocation describes a detected script invocation.
@@ -27,13 +30,113 @@ type Invocation struct {
 	// ResolvedPath is the absolute path to the script on disk.
 	ResolvedPath string
 	// OriginalArg is the script argument as it appeared in the command.
+	// It becomes the script's $0, exactly as a shell would set it.
 	OriginalArg string
+	// Program is the interpreter as written ("bash", "/bin/bash"). Empty
+	// for direct execution, where the shebang names it.
+	Program string
+	// Flags are interpreter options that appeared before the script path.
+	Flags []string
+	// Args are the arguments that followed the script path.
+	Args []string
+}
+
+// MaxBytes is the largest script the gate runs. The approved bytes are
+// passed to the interpreter as one argument, and Linux limits a single
+// argument to 128 KiB including its terminating NUL.
+const MaxBytes = 128*1024 - 1
+
+// shells are the interpreters the gate recognises.
+var shells = []string{"bash", "sh", "zsh"}
+
+func isShell(name string) bool {
+	for _, s := range shells {
+		if name == s {
+			return true
+		}
+	}
+	return false
+}
+
+// checkOption accepts an interpreter option cluster such as -x or -eu.
+// Options that take an argument or change where commands are read from
+// (-c, -s, -i, -o, -O), long options and lone dashes are refused: with
+// them the token after the options is not the script, or the script is
+// not run as written.
+func checkOption(opt string) error {
+	if len(opt) >= 2 && opt[0] == '-' && opt[1] != '-' && strings.ContainsRune(opt[1:], 'c') {
+		return fmt.Errorf("interpreter option %q runs inline code, not a script file. doit already runs every command with sh -c, so send the inner command itself as the command (policy then checks it like any other); for syntax sh lacks, put the code in a script file and have its content approved", opt)
+	}
+	if len(opt) < 2 || opt[0] != '-' {
+		return fmt.Errorf("unsupported interpreter option %q", opt)
+	}
+	for _, c := range opt[1:] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') || strings.ContainsRune("isoO", c) {
+			return fmt.Errorf("unsupported interpreter option %q", opt)
+		}
+	}
+	return nil
+}
+
+// Command returns the argv that runs body, the bytes that were read and
+// hashed, as this invocation would have run the file:
+//
+//	<interpreter> [options] -c <body> <path as written> <args...>
+//
+// The bytes travel in the argument vector, so later writes to the file
+// cannot change what runs, and $0 is the path as written, so
+// dirname "$0" is the script's real directory.
+func (inv *Invocation) Command(body []byte) ([]string, error) {
+	if err := CheckRunnable(body); err != nil {
+		return nil, err
+	}
+	var argv []string
+	if inv.Interpreter == "direct" {
+		prog, shell, err := parseShebang(body)
+		if err != nil {
+			return nil, err
+		}
+		if !shell {
+			return nil, errors.New("script has no shell shebang")
+		}
+		argv = append(argv, prog...)
+	} else {
+		argv = append(append(argv, inv.Program), inv.Flags...)
+	}
+	argv = append(argv, "-c", string(body), inv.OriginalArg)
+	return append(argv, inv.Args...), nil
+}
+
+// CheckRunnable refuses scripts that cannot run as their approved bytes
+// with the same meaning.
+func CheckRunnable(body []byte) error {
+	if len(body) > MaxBytes {
+		return fmt.Errorf("script is larger than %d bytes; doit runs the approved bytes as a single argument", MaxBytes)
+	}
+	if bytes.IndexByte(body, 0) >= 0 {
+		return errors.New("script contains NUL bytes")
+	}
+	// The body follows -c in the argument vector. bash, sh, zsh and dash
+	// read one that starts with - or + as more options ("--", "-", "-e",
+	// "+x"), and then run the next argument, the script's path as written,
+	// as the command string instead of the approved bytes.
+	if len(body) > 0 && (body[0] == '-' || body[0] == '+') {
+		return errors.New("script starts with - or +, which the interpreter would read as an option rather than as the script; start it with a shebang or a comment line")
+	}
+	// bash leaves BASH_SOURCE empty for a -c string, so a script that
+	// finds its siblings with dirname "${BASH_SOURCE[0]}" would silently
+	// use the working directory instead.
+	if bytes.Contains(body, []byte("BASH_SOURCE")) {
+		return errors.New(`script uses BASH_SOURCE, which doit cannot preserve while running the approved bytes; use "$0", which doit sets to the script path`)
+	}
+	return nil
 }
 
 // shellMetacharacters that, if present outside quotes, disqualify a
 // command from script-hash gating. These forms imply the shell is doing
-// work beyond a single invocation, which the gate cannot reason about.
-const shellMetacharacters = "|&;<>()`$"
+// work beyond a single invocation, which the gate cannot reason about. An
+// unquoted newline separates commands, like ;.
+const shellMetacharacters = "|&;<>()`$\n"
 
 // Detect inspects a command string and returns the script invocation if
 // the command is a plain script execution the gate should handle.
@@ -44,17 +147,34 @@ const shellMetacharacters = "|&;<>()`$"
 // read — the caller should surface this as a denial, since we cannot
 // prove the content is trusted.
 func Detect(command, cwd string) (*Invocation, error) {
-	tokens, ok := tokenize(command)
+	words, ok := tokenize(command)
 	if !ok {
 		return nil, nil
 	}
-	if len(tokens) == 0 {
+	if len(words) == 0 {
 		return nil, nil
 	}
+	tokens := make([]string, len(words))
+	for i, w := range words {
+		tokens[i] = w.text
+	}
 
-	interpreter, scriptArg := scriptTargetFrom(tokens)
+	interpreter, program, scriptArg, flags, args := scriptTargetFrom(tokens)
 	if scriptArg == "" {
 		return nil, nil
+	}
+	// The gate passes these words to the interpreter itself, with no shell
+	// in between, so it can only accept words the shell would pass as
+	// they are.
+	for _, w := range words {
+		if w.expansion != "" {
+			return nil, fmt.Errorf("%s contains %s. doit runs gated scripts without a shell and passes each word exactly as written, so it refuses this rather than pass the unexpanded text; to pass the text literally, quote it (for example %s), otherwise write out the value it should expand to", w.raw, w.expansion, shellQuote(w.text))
+		}
+	}
+	for _, opt := range flags {
+		if err := checkOption(opt); err != nil {
+			return nil, err
+		}
 	}
 
 	resolved, err := resolveScriptPath(scriptArg, cwd)
@@ -76,43 +196,70 @@ func Detect(command, cwd string) (*Invocation, error) {
 		Interpreter:  interpreter,
 		ResolvedPath: resolved,
 		OriginalArg:  scriptArg,
+		Program:      program,
+		Flags:        flags,
+		Args:         args,
 	}, nil
 }
 
 // scriptTargetFrom inspects already-tokenised args and returns the
-// interpreter label and the script-argument string, or "" if the
+// interpreter label, the interpreter as written, the script argument, and
+// the options before and arguments after it. scriptArg is "" when the
 // command is not a recognised script invocation.
-func scriptTargetFrom(tokens []string) (interpreter, scriptArg string) {
+func scriptTargetFrom(tokens []string) (interpreter, program, scriptArg string, flags, args []string) {
 	head := tokens[0]
-	switch base := filepath.Base(head); base {
-	case "bash", "sh", "zsh":
-		for _, tok := range tokens[1:] {
+	if base := filepath.Base(head); isShell(base) {
+		for i, tok := range tokens[1:] {
 			if strings.HasPrefix(tok, "-") {
+				flags = append(flags, tok)
 				continue
 			}
-			return base, tok
+			return base, head, tok, flags, tokens[i+2:]
 		}
-		return "", ""
+		return "", "", "", nil, nil
 	}
 	if strings.HasPrefix(head, "./") || strings.HasPrefix(head, "../") || strings.HasPrefix(head, "/") {
-		return "direct", head
+		return "direct", "", head, nil, tokens[1:]
 	}
-	return "", ""
+	return "", "", "", nil, nil
 }
 
-// tokenize splits a command string into whitespace-separated tokens,
-// honouring simple single/double quoting. Returns (nil, false) if the
-// command contains shell metacharacters outside quotes (pipelines,
-// redirects, etc.) — such commands are out of scope for the
-// script-hash gate.
-func tokenize(s string) ([]string, bool) {
-	var tokens []string
+// word is one shell word of a command: its text after quote removal, the
+// text as written, and the first expansion the shell would perform on it
+// ("" when the shell would pass the text as it is).
+type word struct {
+	text      string
+	raw       string
+	expansion string
+}
+
+// tokenize splits a command string into words as sh does for the forms
+// it accepts: blanks separate words; single quotes, double quotes and
+// backslashes quote; quote removal follows POSIX, including empty quoted
+// words and backslash-newline line continuation. Returns (nil, false) if
+// the command contains shell metacharacters outside quotes (pipelines,
+// redirects, separators, substitutions): such commands are out of scope
+// for the script-hash gate. A word the shell would still expand (tilde,
+// glob, brace, a parameter or command substitution inside double quotes,
+// or a comment) is returned with its expansion named, for the caller to
+// refuse.
+func tokenize(s string) ([]word, bool) {
+	var words []word
 	var cur strings.Builder
+	var expansion string
+	start := -1 // byte offset where the current word began; -1 between words
 	inSingle, inDouble := false, false
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
+	flush := func(end int) {
+		if start >= 0 {
+			words = append(words, word{text: cur.String(), raw: s[start:end], expansion: expansion})
+		}
+		cur.Reset()
+		expansion = ""
+		start = -1
+	}
+	mark := func(what string) {
+		if expansion == "" {
+			expansion = what
 		}
 	}
 
@@ -126,39 +273,72 @@ func tokenize(s string) ([]string, bool) {
 				cur.WriteByte(c)
 			}
 		case inDouble:
-			if c == '"' {
+			switch {
+			case c == '"':
 				inDouble = false
-			} else if c == '\\' && i+1 < len(s) {
-				next := s[i+1]
-				if next == '"' || next == '\\' {
-					cur.WriteByte(next)
+			case c == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\\n", s[i+1]) >= 0:
+				// Inside double quotes a backslash quotes only these; a
+				// backslash-newline is removed.
+				if s[i+1] != '\n' {
+					cur.WriteByte(s[i+1])
+				}
+				i++
+			case c == '$' || c == '`':
+				mark("a substitution inside double quotes, which the shell would replace with its value")
+				cur.WriteByte(c)
+			default:
+				cur.WriteByte(c)
+			}
+		case c == ' ' || c == '\t':
+			flush(i)
+		case c == '\\' && i+1 < len(s) && s[i+1] == '\n':
+			// Line continuation: removed, and it does not end the word.
+			i++
+		case strings.IndexByte(shellMetacharacters, c) >= 0:
+			return nil, false
+		default:
+			if start < 0 {
+				start = i
+				if c == '~' {
+					mark("a leading tilde, which the shell would expand to a home directory")
+				}
+				if c == '#' {
+					mark("a leading #, which makes the shell ignore the rest of the line")
+				}
+			}
+			switch c {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '\\':
+				if i+1 < len(s) {
 					i++
+					cur.WriteByte(s[i])
 				} else {
 					cur.WriteByte(c)
 				}
-			} else {
+			case '*', '?', '[':
+				mark("a glob character, which the shell would expand to matching file names")
+				cur.WriteByte(c)
+			case '{':
+				mark("a brace, which the shell would expand into several words")
+				cur.WriteByte(c)
+			default:
 				cur.WriteByte(c)
 			}
-		case c == '\'':
-			inSingle = true
-		case c == '"':
-			inDouble = true
-		case c == ' ' || c == '\t' || c == '\n':
-			flush()
-		case strings.IndexByte(shellMetacharacters, c) >= 0:
-			return nil, false
-		case c == '\\' && i+1 < len(s):
-			cur.WriteByte(s[i+1])
-			i++
-		default:
-			cur.WriteByte(c)
 		}
 	}
 	if inSingle || inDouble {
 		return nil, false
 	}
-	flush()
-	return tokens, true
+	flush(len(s))
+	return words, true
+}
+
+// shellQuote quotes s for sh with single quotes.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // resolveScriptPath resolves scriptArg against cwd, requiring that the
@@ -188,9 +368,10 @@ func resolveScriptPath(scriptArg, cwd string) (string, error) {
 }
 
 // fileHasShellShebang returns true if the file starts with a shebang
-// that names bash, sh, or zsh as the interpreter.
+// that names bash, sh, or zsh as the interpreter, and an error if it does
+// but in a form the gate cannot run.
 func fileHasShellShebang(path string) (bool, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false, fmt.Errorf("open script %s: %w", path, err)
 	}
@@ -201,27 +382,49 @@ func fileHasShellShebang(path string) (bool, error) {
 	if err != nil && n == 0 {
 		return false, fmt.Errorf("read script %s: %w", path, err)
 	}
-	line := string(buf[:n])
+	_, shell, err := parseShebang(buf[:n])
+	return shell, err
+}
+
+// parseShebang returns the program and options the kernel would start for
+// body's shebang line. shell is false when the line does not name bash,
+// sh or zsh. An error means it does, in a form the gate refuses: options
+// on an env line (env -S ...), or shebang arguments that are not plain
+// option clusters. Arguments are split on whitespace, as macOS does.
+func parseShebang(body []byte) (argv []string, shell bool, err error) {
+	line := string(body)
 	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
 		line = line[:nl]
 	}
 	if !strings.HasPrefix(line, "#!") {
-		return false, nil
+		return nil, false, nil
 	}
-	shebang := strings.TrimSpace(line[2:])
-	// Take the first whitespace-separated token of the shebang as the
-	// interpreter path (`#!/usr/bin/env bash` -> `/usr/bin/env`).
-	fields := strings.Fields(shebang)
+	fields := strings.Fields(line[2:])
 	if len(fields) == 0 {
-		return false, nil
+		return nil, false, nil
 	}
-	base := filepath.Base(fields[0])
-	if base == "env" && len(fields) > 1 {
-		base = filepath.Base(fields[1])
+	if filepath.Base(fields[0]) == "env" {
+		for i, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") {
+				continue
+			}
+			if !isShell(filepath.Base(f)) {
+				return nil, false, nil
+			}
+			if i != 0 || len(fields) != 2 {
+				return nil, true, fmt.Errorf("unsupported shebang %q", line)
+			}
+			return fields, true, nil
+		}
+		return nil, false, nil
 	}
-	switch base {
-	case "bash", "sh", "zsh":
-		return true, nil
+	if !isShell(filepath.Base(fields[0])) {
+		return nil, false, nil
 	}
-	return false, nil
+	for _, opt := range fields[1:] {
+		if err := checkOption(opt); err != nil {
+			return nil, true, fmt.Errorf("unsupported shebang %q: %w", line, err)
+		}
+	}
+	return fields, true, nil
 }

@@ -10,18 +10,20 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/marcelocantos/doit/internal/filelock"
 )
 
 // PolicyEntry is a single learned policy rule.
 type PolicyEntry struct {
-	ID          string        `yaml:"id"`
-	Description string        `yaml:"description"`
-	Match       MatchCriteria `yaml:"match"`
-	Decision    string        `yaml:"decision"`    // "allow", "deny", "escalate"
-	Reasoning   string        `yaml:"reasoning"`   // why this decision was made
-	Confidence  string        `yaml:"confidence"`   // "high", "medium", "low"
-	Provenance  string        `yaml:"provenance"`   // "human", "gatekeeper"
-	Approved    bool          `yaml:"approved"`
+	ID          string         `yaml:"id"`
+	Description string         `yaml:"description"`
+	Match       MatchCriteria  `yaml:"match"`
+	Decision    string         `yaml:"decision"`   // "allow", "deny", "escalate"
+	Reasoning   string         `yaml:"reasoning"`  // why this decision was made
+	Confidence  string         `yaml:"confidence"` // "high", "medium", "low"
+	Provenance  string         `yaml:"provenance"` // "human", "gatekeeper"
+	Approved    bool           `yaml:"approved"`
 	Review      ReviewSchedule `yaml:"review"`
 }
 
@@ -96,17 +98,35 @@ func validateDecision(s string) error {
 // SaveStore writes policy entries to path atomically using a temp file + rename.
 // Parent directories are created if they don't exist.
 func SaveStore(path string, entries []PolicyEntry) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create policy store dir: %w", err)
+	lock, err := lockStore(path)
+	if err != nil {
+		return err
 	}
+	defer lock.Close()
+	return saveStore(path, entries)
+}
+
+// lockStore holds a stable sidecar across both the read and atomic rename.
+func lockStore(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, fmt.Errorf("create policy store dir: %w", err)
+	}
+	lock, err := filelock.Open(path + ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("lock learned policy store: %w", err)
+	}
+	return lock, nil
+}
+
+// saveStore requires the caller to hold the store lock.
+func saveStore(path string, entries []PolicyEntry) error {
 
 	data, err := yaml.Marshal(storeFile{Entries: entries})
 	if err != nil {
 		return fmt.Errorf("marshal policy store: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(dir, ".learned-policy-*.yaml")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".learned-policy-*.yaml")
 	if err != nil {
 		return fmt.Errorf("create temp policy file: %w", err)
 	}
@@ -131,6 +151,12 @@ func SaveStore(path string, entries []PolicyEntry) error {
 // AppendEntries adds newEntries to the store at path, skipping any whose ID
 // already exists. Returns the count of entries actually added.
 func AppendEntries(path string, newEntries []PolicyEntry) (int, error) {
+	lock, err := lockStore(path)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Close()
+
 	existing, err := LoadStore(path)
 	if err != nil {
 		return 0, err
@@ -145,11 +171,12 @@ func AppendEntries(path string, newEntries []PolicyEntry) (int, error) {
 	for _, e := range newEntries {
 		if !seen[e.ID] {
 			existing = append(existing, e)
+			seen[e.ID] = true
 			added++
 		}
 	}
 
-	if err := SaveStore(path, existing); err != nil {
+	if err := saveStore(path, existing); err != nil {
 		return 0, err
 	}
 	return added, nil
@@ -158,6 +185,12 @@ func AppendEntries(path string, newEntries []PolicyEntry) (int, error) {
 // UpdateEntry loads the store, applies fn to the entry with the given id, and
 // saves. Returns an error if the id is not found.
 func UpdateEntry(path string, id string, fn func(*PolicyEntry)) error {
+	lock, err := lockStore(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	entries, err := LoadStore(path)
 	if err != nil {
 		return err
@@ -166,7 +199,7 @@ func UpdateEntry(path string, id string, fn func(*PolicyEntry)) error {
 	for i := range entries {
 		if entries[i].ID == id {
 			fn(&entries[i])
-			return SaveStore(path, entries)
+			return saveStore(path, entries)
 		}
 	}
 	return fmt.Errorf("policy entry %q: not found", id)
@@ -175,6 +208,12 @@ func UpdateEntry(path string, id string, fn func(*PolicyEntry)) error {
 // DeleteEntry removes the entry with the given id from the store. Returns an
 // error if the id is not found.
 func DeleteEntry(path string, id string) error {
+	lock, err := lockStore(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	entries, err := LoadStore(path)
 	if err != nil {
 		return err
@@ -183,7 +222,7 @@ func DeleteEntry(path string, id string) error {
 	for i, e := range entries {
 		if e.ID == id {
 			remaining := append(entries[:i:i], entries[i+1:]...)
-			return SaveStore(path, remaining)
+			return saveStore(path, remaining)
 		}
 	}
 	return fmt.Errorf("policy entry %q: not found", id)

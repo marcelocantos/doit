@@ -24,14 +24,14 @@ func TestRegister_AddsTools(t *testing.T) {
 	Register(srv, eng)
 
 	tools := srv.ListTools()
-	expected := []string{"doit_execute", "doit_dry_run", "doit_policy_status", "doit_approve"}
+	expected := []string{"doit_execute", "doit_dry_run", "doit_policy_status", "doit_approve", "doit_audit_rotate"}
 	for _, name := range expected {
 		if _, ok := tools[name]; !ok {
 			t.Errorf("missing tool: %s", name)
 		}
 	}
-	if len(tools) != 20 {
-		t.Errorf("expected 20 tools, got %d", len(tools))
+	if len(tools) != 21 {
+		t.Errorf("expected 21 tools, got %d", len(tools))
 	}
 }
 
@@ -97,6 +97,89 @@ func TestExecute_PolicyDeny(t *testing.T) {
 	}
 }
 
+// 🎯T40/T48.1: when the client cannot answer an elicitation, the handler
+// must stop rather than fall through to execution.
+func TestExecute_ElicitationErrorCreatesNoMarker(t *testing.T) {
+	eng := newTestEngine(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	srv := server.NewMCPServer("test", "0.0.1")
+	result, err := handleExecute(srv, eng)(context.Background(), newCallReq("doit_execute", map[string]any{
+		"command": "touch " + marker,
+		"cwd":     dir,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("marker exists after elicitation failure (err=%v)", err)
+	}
+	if !result.IsError || !strings.Contains(textContent(t, result), "Approval unavailable") {
+		t.Fatalf("want an elicitation error before dispatch, got %s", textContent(t, result))
+	}
+}
+
+// 🎯T57: rotation is a defined operation: it archives the log beside
+// itself and starts the new file with a record that chains to it.
+func TestAuditRotate(t *testing.T) {
+	eng := newTestEngine(t)
+	if res := eng.Execute(context.Background(), engine.Request{Command: "printf x", Cwd: t.TempDir(), Retry: true}); res.AuditSeq == 0 {
+		t.Fatalf("fixture: nothing recorded: %+v", res)
+	}
+	result, err := handleAuditRotate(eng)(context.Background(), newCallReq("doit_audit_rotate", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := textContent(t, result)
+	if result.IsError || !strings.Contains(text, eng.AuditPath()+".") {
+		t.Fatalf("rotate: %s", text)
+	}
+	data, err := os.ReadFile(eng.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"rotated_from"`) {
+		t.Fatalf("new log does not start with a rotation record: %s", data)
+	}
+	verify, err := handleAuditVerify(eng)(context.Background(), newCallReq("doit_audit_verify", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verify.IsError {
+		t.Fatalf("verify after rotation: %s", textContent(t, verify))
+	}
+}
+
+func TestAuditQuery_ReportsMalformedEntryWithoutMatch(t *testing.T) {
+	eng := newTestEngine(t)
+	if err := os.WriteFile(eng.AuditPath(), []byte("{\"policy_result\":\"allow\"}\n{\"policy_result\":\"deny\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := handleAuditQuery(eng)(context.Background(), newCallReq("doit_audit_query", map[string]any{
+		"latest": true, "policy_result": "deny",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError || !strings.Contains(textContent(t, result), "skipped 1 malformed") {
+		t.Fatalf("expected a warning for the invalid row, got %q", textContent(t, result))
+	}
+}
+
+func TestRepoRead_RequiresEngineProjectRoot(t *testing.T) {
+	eng := newTestEngine(t)
+	fixture := t.TempDir()
+	result, err := handleRepoRead(eng)(context.Background(), newCallReq("doit_repo_read", map[string]any{
+		"filename": "go.mod", "project_root": fixture,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError || !strings.Contains(textContent(t, result), "engine project root is not configured") {
+		t.Fatalf("expected a missing project root error, got %s", textContent(t, result))
+	}
+}
+
 func TestExecute_MissingCommand(t *testing.T) {
 	eng := newTestEngine(t)
 	srv := server.NewMCPServer("test", "0.0.1", server.WithElicitation())
@@ -132,8 +215,35 @@ func TestPolicyStatus(t *testing.T) {
 	}
 }
 
-func TestApprove_NoTokenStore(t *testing.T) {
-	eng := newTestEngine(t) // L3 disabled = no token store
+func TestApprove_PreservesHumanApproval(t *testing.T) {
+	eng := newTestEngine(t)
+	ctx := context.Background()
+	for _, command := range []string{"printf approved", "printf  approved"} {
+		t.Run(command, func(t *testing.T) {
+			req := engine.Request{Command: command, Cwd: t.TempDir()}
+			token, err := eng.IssueHumanApproval(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := handleApprove(eng)(ctx, newCallReq("doit_approve", map[string]any{
+				"token": token, "command": command,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.IsError {
+				t.Fatalf("approval check failed: %s", textContent(t, result))
+			}
+			req.Approved = token
+			if res := eng.Execute(ctx, req); res.PolicyDecision != "allow" || res.Stdout != "approved" {
+				t.Fatalf("execution got %s: %s", res.PolicyDecision, res.PolicyReason)
+			}
+		})
+	}
+}
+
+func TestApprove_UnknownToken(t *testing.T) {
+	eng := newTestEngine(t)
 	handler := handleApprove(eng)
 
 	result, err := handler(context.Background(), newCallReq("doit_approve", map[string]any{
@@ -144,7 +254,7 @@ func TestApprove_NoTokenStore(t *testing.T) {
 		t.Fatalf("handler error: %v", err)
 	}
 	if !result.IsError {
-		t.Error("expected error result when token store is disabled")
+		t.Error("expected error for an unknown token")
 	}
 }
 

@@ -10,6 +10,7 @@ package mcptools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -24,7 +25,7 @@ import (
 	"github.com/marcelocantos/doit/engine"
 	"github.com/marcelocantos/doit/internal/audit"
 	"github.com/marcelocantos/doit/internal/config"
-	doitctx "github.com/marcelocantos/doit/internal/context"
+
 	"github.com/marcelocantos/doit/internal/policy"
 )
 
@@ -56,6 +57,7 @@ func Register(srv *server.MCPServer, eng *engine.Engine) {
 			mcp.WithString("justification", mcp.Description("Why the agent needs this command")),
 			mcp.WithString("safety_arg", mcp.Description("Why the agent believes the command is safe")),
 			mcp.WithString("cwd", mcp.Description("Working directory context")),
+			mcp.WithString("approved", mcp.Description("Human approval token to check without consuming it")),
 			mcp.WithNumber("timeout_seconds", mcp.Description("Intended kill-after-N-seconds bound (informational for dry-run)")),
 			mcp.WithNumber("expected_duration_seconds", mcp.Description("Agent's estimate of how long the command should take (informational for dry-run)")),
 		),
@@ -73,7 +75,7 @@ func Register(srv *server.MCPServer, eng *engine.Engine) {
 	srv.AddTool(
 		mcp.NewTool("doit_approve",
 			mcp.WithDescription("Validate an approval token for a previously escalated command. "+
-				"Tokens are single-use and time-limited."),
+				"Validation preserves the token for a single execution before it expires."),
 			mcp.WithString("token", mcp.Required(), mcp.Description("The approval token")),
 			mcp.WithString("command", mcp.Required(), mcp.Description("The original command (must match exactly)")),
 		),
@@ -96,6 +98,17 @@ func Register(srv *server.MCPServer, eng *engine.Engine) {
 				"Returns OK if the chain is valid, or describes the first violation found."),
 		),
 		handleAuditVerify(eng),
+	)
+
+	srv.AddTool(
+		mcp.NewTool("doit_audit_rotate",
+			mcp.WithDescription("Rotate the audit log now. The current file is archived beside it "+
+				"(audit.jsonl.<last seq>) and the new file starts with a record that chains to the "+
+				"archive, so the chain continues and running doit servers follow it. doit never deletes "+
+				"archives. The log also rotates by itself when it reaches audit.max_size_mb. Moving or "+
+				"truncating the file by hand is treated as tampering and stops commands."),
+		),
+		handleAuditRotate(eng),
 	)
 
 	srv.AddTool(
@@ -231,10 +244,10 @@ func Register(srv *server.MCPServer, eng *engine.Engine) {
 		mcp.NewTool("doit_repo_read",
 			mcp.WithDescription("Read a file from the project repository for claim verification. "+
 				"Only files in the hardcoded allowlist are accessible: "+
-				".gitignore, Makefile, go.mod, package.json, Cargo.toml, pyproject.toml, CLAUDE.md, .doit/config.yaml. "+
+				".gitignore, Makefile, go.mod, package.json, Cargo.toml, pyproject.toml, CLAUDE.md, AGENTS.md, .doit/config.yaml. "+
 				"Returns the file contents or an error if the file is not allowed or does not exist."),
 			mcp.WithString("filename", mcp.Required(), mcp.Description("File to read (must be in the allowlist)")),
-			mcp.WithString("project_root", mcp.Description("Project root directory (defaults to engine project root or cwd)")),
+			mcp.WithString("project_root", mcp.Description("Optional assertion that the path matches the engine's configured project root")),
 		),
 		handleRepoRead(eng),
 	)
@@ -299,54 +312,54 @@ func handleExecute(srv *server.MCPServer, eng *engine.Engine) server.ToolHandler
 				decision, err := elicitPolicyDecision(ctx, srv, command, evalResult)
 				latencyMs := float64(time.Since(t0).Microseconds()) / 1000.0
 				if err != nil {
-					// Elicitation not supported or failed — fall through to
-					// normal execution which will return the denial.
-					return executeAndRespond(ctx, eng, r)
+					return mcp.NewToolResultError(fmt.Sprintf("Approval unavailable: %v", err)), nil
 				}
 
 				switch decision {
-				case "allow_once":
-					r.Retry = true
+				case "allow_once", "allow_always":
+					r.Approved, err = eng.IssueHumanApproval(r)
+					if err != nil {
+						return mcp.NewToolResultError(fmt.Sprintf("Failed to record approval: %v", err)), nil
+					}
 					result := eng.Execute(ctx, r)
-					eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
-						PolicyResult:         "allow_once",
+					if decision == "allow_always" {
+						if err := eng.RecordDecision(command, "allow"); err != nil {
+							return mcp.NewToolResultError(fmt.Sprintf("Command exited with code %d. Failed to save approval: %v", result.ExitCode, err)), nil
+						}
+					}
+					_, auditErr := eng.LogElicitationEntry(&audit.LogOptions{
+						PolicyResult:         decision,
 						ParentSeq:            result.AuditSeq,
 						ElicitationPrompt:    prompt,
-						ElicitationChoice:    "allow_once",
+						ElicitationChoice:    decision,
 						ElicitationLatencyMs: latencyMs,
 					})
-					return buildResult(result), nil
-				case "allow_always":
-					r.Retry = true
-					result := eng.Execute(ctx, r)
-					_ = eng.RecordDecision(command, "allow")
-					eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
-						PolicyResult:         "allow_always",
-						ParentSeq:            result.AuditSeq,
-						ElicitationPrompt:    prompt,
-						ElicitationChoice:    "allow_always",
-						ElicitationLatencyMs: latencyMs,
-					})
-					elicitRulePromotion(ctx, srv, eng, command, "allow", result.AuditSeq)
-					return buildResult(result), nil
+					if decision == "allow_always" {
+						elicitRulePromotion(ctx, srv, eng, command, "allow", result.AuditSeq)
+					}
+					return withAuditError(buildResult(result), auditErr), nil
 				case "deny":
-					eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+					_, auditErr := eng.LogElicitationEntry(&audit.LogOptions{
 						PolicyResult:         "deny_once",
 						ElicitationPrompt:    prompt,
 						ElicitationChoice:    "deny_once",
 						ElicitationLatencyMs: latencyMs,
 					})
-					return mcp.NewToolResultError(fmt.Sprintf("Denied by user: %s", command)), nil
+					return withAuditError(mcp.NewToolResultError(fmt.Sprintf("Denied by user: %s", command)), auditErr), nil
 				case "deny_always":
-					eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+					_, auditErr := eng.LogElicitationEntry(&audit.LogOptions{
 						PolicyResult:         "deny_always",
 						ElicitationPrompt:    prompt,
 						ElicitationChoice:    "deny_always",
 						ElicitationLatencyMs: latencyMs,
 					})
-					_ = eng.RecordDecision(command, "deny")
+					if err := eng.RecordDecision(command, "deny"); err != nil {
+						return withAuditError(mcp.NewToolResultError(fmt.Sprintf("Denied by user, but the permanent denial was not saved: %v", err)), auditErr), nil
+					}
 					elicitRulePromotion(ctx, srv, eng, command, "deny", 0)
-					return mcp.NewToolResultError(fmt.Sprintf("Denied by user (permanent): %s", command)), nil
+					return withAuditError(mcp.NewToolResultError(fmt.Sprintf("Denied by user (permanent): %s", command)), auditErr), nil
+				default:
+					return mcp.NewToolResultError("Invalid approval decision"), nil
 				}
 			}
 
@@ -365,13 +378,19 @@ func handleExecute(srv *server.MCPServer, eng *engine.Engine) server.ToolHandler
 // the user via MCP elicitation, showing the resolved path, size, hash,
 // and a content preview. Returns true if the user approves.
 func elicitScriptApproval(ctx context.Context, srv *server.MCPServer, info *engine.ScriptApprovalRequest) (bool, error) {
+	args := "(none)"
+	if len(info.Args) > 0 {
+		args = fmt.Sprintf("%q", info.Args)
+	}
 	message := fmt.Sprintf(
 		"Shell script requires content-hash approval (first encounter).\n\n"+
-			"Path: %s\nInterpreter: %s\nSize: %d bytes\nHash: %s\n\n"+
+			"Path: %s\nInterpreter: %s\nArguments: %s\nSize: %d bytes\nHash: %s\n\n"+
 			"--- Content preview ---\n%s-----------------------\n\n"+
 			"Approval is recorded by content hash: future invocations of the same "+
-			"contents run without prompting; modifications force re-approval.",
-		info.Path, info.Interpreter, info.SizeBytes, info.ContentHash, info.ContentPreview,
+			"contents run without prompting, with any arguments; modifications force "+
+			"re-approval. Files the script sources or runs, the interpreter found on "+
+			"PATH, and the interpreter's start-up files are not covered by this approval.",
+		info.Path, info.Interpreter, args, info.SizeBytes, info.ContentHash, info.ContentPreview,
 	)
 
 	result, err := srv.RequestElicitation(ctx, mcp.ElicitationRequest{
@@ -493,7 +512,7 @@ func elicitRulePromotion(ctx context.Context, srv *server.MCPServer, eng *engine
 		},
 	})
 	if err != nil || result.Action != mcp.ElicitationResponseActionAccept {
-		eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+		logElicitation(eng, &audit.LogOptions{
 			PolicyResult:      "proposal_declined",
 			ParentSeq:         parentSeq,
 			ElicitationPrompt: promotionPrompt,
@@ -504,7 +523,7 @@ func elicitRulePromotion(ctx context.Context, srv *server.MCPServer, eng *engine
 
 	data, ok := result.Content.(map[string]any)
 	if !ok {
-		eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+		logElicitation(eng, &audit.LogOptions{
 			PolicyResult:      "proposal_declined",
 			ParentSeq:         parentSeq,
 			ElicitationPrompt: promotionPrompt,
@@ -523,7 +542,7 @@ func elicitRulePromotion(ctx context.Context, srv *server.MCPServer, eng *engine
 				log.Printf("doit: write starlark rule: %v", writeErr)
 				ruleID = ""
 			}
-			eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+			logElicitation(eng, &audit.LogOptions{
 				PolicyResult:           "proposal_accepted",
 				ParentSeq:              parentSeq,
 				ElicitationPrompt:      promotionPrompt,
@@ -537,12 +556,30 @@ func elicitRulePromotion(ctx context.Context, srv *server.MCPServer, eng *engine
 	}
 
 	// User selected "No rule — just remember this command".
-	eng.LogElicitationEntry(&audit.LogOptions{ //nolint:errcheck
+	logElicitation(eng, &audit.LogOptions{
 		PolicyResult:      "proposal_declined",
 		ParentSeq:         parentSeq,
 		ElicitationPrompt: promotionPrompt,
 		ElicitationChoice: "proposal_declined",
 	})
+}
+
+// logElicitation records a phase-2 (rule promotion) entry. The command
+// decision has already been made and reported, so a failure here is only
+// printed, by the engine, on the server's stderr.
+func logElicitation(eng *engine.Engine, opts *audit.LogOptions) {
+	_, _ = eng.LogElicitationEntry(opts)
+}
+
+// withAuditError marks res as failed and says why when the record of the
+// human's decision could not be written.
+func withAuditError(res *mcp.CallToolResult, err error) *mcp.CallToolResult {
+	if err == nil {
+		return res
+	}
+	res.IsError = true
+	res.Content = append(res.Content, mcp.NewTextContent("doit: record elicitation: "+err.Error()))
+	return res
 }
 
 func executeAndRespond(ctx context.Context, eng *engine.Engine, r engine.Request) (*mcp.CallToolResult, error) {
@@ -568,12 +605,15 @@ func buildResult(result *engine.Result) *mcp.CallToolResult {
 			"rule_id":  result.PolicyRuleID,
 		}
 	}
-	if result.EscalateToken != "" {
-		resp["escalate_token"] = result.EscalateToken
+
+	// The command's record could not be written. exit_code stays the
+	// command's own; the result is still an error.
+	if result.AuditError != "" {
+		resp["audit_error"] = result.AuditError
 	}
 
 	data, _ := json.MarshalIndent(resp, "", "  ")
-	isError := result.ExitCode != 0
+	isError := result.ExitCode != 0 || result.AuditError != ""
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{mcp.NewTextContent(string(data))},
 		IsError: isError,
@@ -593,6 +633,7 @@ func handleDryRun(eng *engine.Engine) server.ToolHandlerFunc {
 			Justification:           argString(args, "justification"),
 			SafetyArg:               argString(args, "safety_arg"),
 			Cwd:                     argString(args, "cwd"),
+			Approved:                argString(args, "approved"),
 			TimeoutSeconds:          argInt(args, "timeout_seconds"),
 			ExpectedDurationSeconds: argInt(args, "expected_duration_seconds"),
 		}
@@ -631,12 +672,11 @@ func handleApprove(eng *engine.Engine) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("missing required parameter: command"), nil
 		}
 
-		cmdArgs := strings.Fields(command)
-		if err := eng.ValidateApproval(token, cmdArgs); err != nil {
+		if err := eng.ValidateCommandApproval(token, command); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("approval failed: %v", err)), nil
 		}
 
-		return mcp.NewToolResultText("Approval token validated. Command is now authorized."), nil
+		return mcp.NewToolResultText("Approval token matches the command. Execution still checks its scope."), nil
 	}
 }
 
@@ -668,6 +708,19 @@ func handleAuditVerify(eng *engine.Engine) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(fmt.Sprintf("Audit chain violation: %v", err)), nil
 		}
 		return mcp.NewToolResultText("Audit log integrity verified — hash chain is valid."), nil
+	}
+}
+
+func handleAuditRotate(eng *engine.Engine) server.ToolHandlerFunc {
+	return func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		archive, err := eng.RotateAuditLog()
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Audit log not rotated: %v", err)), nil
+		}
+		if archive == "" {
+			return mcp.NewToolResultText("Audit log has no entries since its last rotation; nothing to rotate."), nil
+		}
+		return mcp.NewToolResultText(fmt.Sprintf("Audit log rotated. Archive: %s", archive)), nil
 	}
 }
 
@@ -767,25 +820,15 @@ func handleAuditQuery(eng *engine.Engine) server.ToolHandlerFunc {
 
 		if latest {
 			entry, err := audit.QueryLatest(eng.AuditPath(), f)
-			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("Failed to query audit log: %v", err)), nil
-			}
 			if entry == nil {
-				return mcp.NewToolResultText(""), nil
+				return auditQueryResult("", err), nil
 			}
 			stripFields(entry, includeL3, includeExcerpts, includeElicitation)
 			data, _ := json.Marshal(entry)
-			return mcp.NewToolResultText(string(data)), nil
+			return auditQueryResult(string(data), err), nil
 		}
 
 		entries, err := audit.Query(eng.AuditPath(), f)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Failed to query audit log: %v", err)), nil
-		}
-		if len(entries) == 0 {
-			return mcp.NewToolResultText(""), nil
-		}
-
 		var b strings.Builder
 		for i := range entries {
 			stripFields(&entries[i], includeL3, includeExcerpts, includeElicitation)
@@ -793,8 +836,25 @@ func handleAuditQuery(eng *engine.Engine) server.ToolHandlerFunc {
 			b.Write(data)
 			b.WriteByte('\n')
 		}
-		return mcp.NewToolResultText(b.String()), nil
+		return auditQueryResult(b.String(), err), nil
 	}
+}
+
+func auditQueryResult(text string, err error) *mcp.CallToolResult {
+	if err == nil {
+		return mcp.NewToolResultText(text)
+	}
+	var malformed *audit.MalformedEntriesError
+	if !errors.As(err, &malformed) {
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to query audit log: %v", err))
+	}
+	warning := "Warning: " + malformed.Error()
+	if text == "" {
+		return mcp.NewToolResultText(warning)
+	}
+	result := mcp.NewToolResultText(text)
+	result.Content = append(result.Content, mcp.NewTextContent(warning))
+	return result
 }
 
 // parseTimeOrDuration parses s as either a Go duration (e.g. "1h", "30m") —
@@ -848,7 +908,7 @@ func handlePolicyDelete(eng *engine.Engine) server.ToolHandlerFunc {
 		if id == "" {
 			return mcp.NewToolResultError("missing required parameter: id"), nil
 		}
-		if err := policy.DeleteEntry(eng.StorePath(), id); err != nil {
+		if err := eng.DeletePolicyEntry(id); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Delete failed: %v", err)), nil
 		}
 		return mcp.NewToolResultText(fmt.Sprintf("Deleted policy entry %q.", id)), nil
@@ -1008,18 +1068,7 @@ func handleRepoRead(eng *engine.Engine) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("missing required parameter: filename"), nil
 		}
 
-		projectRoot := argString(args, "project_root")
-		if projectRoot == "" {
-			// Fall back to cwd. (The engine's ProjectRoot is not stored separately;
-			// callers should pass project_root explicitly when known.)
-			var err error
-			projectRoot, err = os.Getwd()
-			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("cannot determine project root: %v", err)), nil
-			}
-		}
-
-		data, err := doitctx.ReadRepoFile(projectRoot, filename)
+		data, err := eng.ReadRepoFile(argString(args, "project_root"), filename)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

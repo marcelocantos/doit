@@ -5,6 +5,7 @@ package engine
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +79,7 @@ func TestEvaluate_DangerousCommand(t *testing.T) {
 }
 
 func TestExecute_SimpleCommand(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "cat",
@@ -91,7 +92,7 @@ func TestExecute_SimpleCommand(t *testing.T) {
 }
 
 func TestExecute_ShellExec(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("shell exec works\n"), 0644)
 
@@ -108,7 +109,7 @@ func TestExecute_ShellExec(t *testing.T) {
 }
 
 func TestExecute_ShellExec_Pipeline(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "data.txt"), []byte("alpha\nbeta\ngamma\n"), 0644)
 
@@ -126,7 +127,7 @@ func TestExecute_ShellExec_Pipeline(t *testing.T) {
 }
 
 func TestExecute_ShellExec_ExitCode(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "exit 42",
@@ -137,7 +138,7 @@ func TestExecute_ShellExec_ExitCode(t *testing.T) {
 }
 
 func TestExecute_ShellExec_Env(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo $DOIT_TEST_VAR",
@@ -151,16 +152,16 @@ func TestExecute_ShellExec_Env(t *testing.T) {
 	}
 }
 
-func TestExecute_ArgsUsePipeline(t *testing.T) {
-	eng := newTestEngine(t)
+func TestExecute_ArgsOnlyRequest(t *testing.T) {
+	eng := newTestEngineWithL3(t)
 
-	// When Args is set, should use pipeline parser (legacy path), not sh -c.
+	// Args-only callers still supply a command through the shell.
 	result := eng.Execute(context.Background(), Request{
 		Args: []string{"cat"},
 		Cwd:  t.TempDir(),
 	})
 	if result.ExitCode != 0 {
-		t.Errorf("expected exit code 0 via pipeline path, got %d; stderr: %s", result.ExitCode, result.Stderr)
+		t.Errorf("expected exit code 0 for args-only request, got %d; stderr: %s", result.ExitCode, result.Stderr)
 	}
 }
 
@@ -178,6 +179,96 @@ func TestExecute_PolicyDeny(t *testing.T) {
 	}
 }
 
+func TestExecuteRequiresExplicitAllow(t *testing.T) {
+	eng := newTestEngine(t)
+	req := Request{Command: "printf fixture", Cwd: filepath.Join(t.TempDir(), "missing")}
+	ctx := context.Background()
+
+	// An unavailable working directory prevents the shell from starting
+	// even if the command is incorrectly dispatched.
+	for _, tc := range []struct {
+		name string
+		run  func() *Result
+	}{
+		{"buffered", func() *Result { return eng.Execute(ctx, req) }},
+		{"streaming", func() *Result { return eng.ExecuteStreaming(ctx, req, io.Discard, io.Discard) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.run()
+			if res.ExitCode != 1 || res.PolicyDecision != "escalate" {
+				t.Errorf("want an execution-boundary rejection of escalation, got %+v", res)
+			}
+		})
+	}
+}
+
+func TestExecuteEscalationDoesNotIssueApproval(t *testing.T) {
+	eng := newTestEngineWithL3(t)
+	eng.policyL3 = policy.NewLevel3(&mockSessionPrompter{response: `{"decision":"escalate","reasoning":"requires review"}`})
+	res := eng.Execute(context.Background(), Request{
+		Command: "printf fixture",
+		Cwd:     filepath.Join(t.TempDir(), "missing"),
+	})
+	if res.PolicyDecision != "escalate" || res.ExitCode == 0 {
+		t.Fatalf("expected a blocked L3 escalation, got %s (exit %d)", res.PolicyDecision, res.ExitCode)
+	}
+	if res.EscalateToken != "" {
+		t.Fatal("escalation returned an approval token before the human decision")
+	}
+}
+
+func TestEvaluatePreservesHumanApproval(t *testing.T) {
+	eng := newTestEngine(t)
+	req := Request{Command: "printf approved", Cwd: t.TempDir()}
+	token, err := eng.IssueHumanApproval(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Approved = token
+	ctx := context.Background()
+	if res := eng.Evaluate(ctx, req); res.Decision != "allow" {
+		t.Fatalf("dry run got %s: %s", res.Decision, res.Reason)
+	}
+	if res := eng.Execute(ctx, req); res.PolicyDecision != "allow" || res.Stdout != "approved" {
+		t.Fatalf("execution got %s: %s", res.PolicyDecision, res.PolicyReason)
+	}
+	if res := eng.Evaluate(ctx, req); res.Decision != "deny" {
+		t.Fatalf("used approval got %s", res.Decision)
+	}
+}
+
+func TestValidateApprovalPreservesHumanApproval(t *testing.T) {
+	eng := newTestEngine(t)
+	req := Request{Args: []string{"printf", "approved"}, Cwd: t.TempDir()}
+	token, err := eng.IssueHumanApproval(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ValidateApproval(token, req.Args); err != nil {
+		t.Fatal(err)
+	}
+	req.Approved = token
+	if res := eng.Execute(context.Background(), req); res.PolicyDecision != "allow" || res.Stdout != "approved" {
+		t.Fatalf("execution got %s: %s", res.PolicyDecision, res.PolicyReason)
+	}
+}
+
+func TestReadRepoFileUsesConfiguredRoot(t *testing.T) {
+	root := t.TempDir()
+	eng := newTestEngineInRoot(t, root)
+	manifest := []byte("module example.test/fixture\n")
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ReadRepoFile("", "go.mod")
+	if err != nil || string(got) != string(manifest) {
+		t.Fatalf("configured repo read got %q, %v", got, err)
+	}
+	if _, err := eng.ReadRepoFile(t.TempDir(), "go.mod"); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("expected project root mismatch, got %v", err)
+	}
+}
+
 func TestPolicyStatus(t *testing.T) {
 	eng := newTestEngine(t)
 
@@ -188,7 +279,7 @@ func TestPolicyStatus(t *testing.T) {
 }
 
 func TestExecuteStreaming(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	var stdout, stderr strings.Builder
 	result := eng.ExecuteStreaming(context.Background(), Request{
@@ -633,6 +724,11 @@ func TestWorkSessionExpired(t *testing.T) {
 
 func newTestEngine(t *testing.T) *Engine {
 	t.Helper()
+	return newTestEngineInRoot(t, "")
+}
+
+func newTestEngineInRoot(t *testing.T, root string) *Engine {
+	t.Helper()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	auditPath := filepath.Join(dir, "audit.jsonl")
@@ -642,10 +738,11 @@ func newTestEngine(t *testing.T) *Engine {
 			"policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n",
 	), 0600)
 
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, ProjectRoot: root})
 	if err != nil {
 		t.Fatalf("newTestEngine: %v", err)
 	}
+	t.Cleanup(eng.Close)
 	return eng
 }
 

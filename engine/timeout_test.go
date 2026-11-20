@@ -13,7 +13,7 @@ import (
 )
 
 func TestTimeout_HappyPath(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	res := eng.Execute(context.Background(), Request{
 		Command:        "echo ok",
@@ -29,7 +29,7 @@ func TestTimeout_HappyPath(t *testing.T) {
 }
 
 func TestTimeout_KillsRunawayProcess(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	start := time.Now()
 	res := eng.Execute(context.Background(), Request{
@@ -51,7 +51,7 @@ func TestTimeout_KillsRunawayProcess(t *testing.T) {
 }
 
 func TestTimeout_ZeroValueMeansNoTimeout(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	res := eng.Execute(context.Background(), Request{
 		Command:        "echo no-timeout",
@@ -67,7 +67,7 @@ func TestTimeout_ZeroValueMeansNoTimeout(t *testing.T) {
 }
 
 func TestTimeout_AuditRecordsExpectedAndActual(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	_ = eng.Execute(context.Background(), Request{
 		Command:                 "echo x",
@@ -101,7 +101,7 @@ func TestTimeout_AuditRecordsExpectedAndActual(t *testing.T) {
 }
 
 func TestTimeout_AuditFlagsTimeout(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 
 	_ = eng.Execute(context.Background(), Request{
 		Command:        "sleep 10",

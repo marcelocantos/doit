@@ -16,7 +16,7 @@ import (
 // an isolated test-local path so we don't touch the user's real file.
 func newTestEngineForDurations(t *testing.T) *Engine {
 	t.Helper()
-	eng := newTestEngine(t)
+	eng := newTestEngineWithL3(t)
 	dir := t.TempDir()
 	eng.durationStore = policy.NewDurationStore(filepath.Join(dir, "stats.yaml"))
 	return eng
@@ -46,16 +46,16 @@ func TestEngine_LearnAndFlagAnomaly(t *testing.T) {
 		t.Fatal("expected at least one learned pattern")
 	}
 
-	// `echo` runs in single-digit milliseconds, so an agent declaring
-	// expected_duration_seconds=1 is over-estimating by ~250× — the
-	// anomaly rule should fire. This exercises the end-to-end path:
-	// real audit log → aggregator → store → evaluator.
+	// The expectation has to sit above p95*anomalyFactor for whatever
+	// wall time `echo` actually took. One second is not enough when the
+	// machine is busy or the race detector slows the samples, and then
+	// L3's mock allow hides the miss. A day is past any local sample.
 	res := eng.Evaluate(context.Background(), Request{
 		Command:                 "echo learned",
-		ExpectedDurationSeconds: 1,
+		ExpectedDurationSeconds: 24 * 60 * 60,
 	})
 	if res.RuleID != "duration-anomaly" {
-		t.Errorf("expected duration-anomaly to fire for 1s expectation on an echo that takes ~ms; got %+v", res)
+		t.Errorf("expected duration-anomaly to fire for a one-day expectation on echo; got %+v", res)
 	}
 }
 

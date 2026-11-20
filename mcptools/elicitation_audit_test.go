@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcpclient "github.com/mark3labs/mcp-go/client"
@@ -165,6 +166,27 @@ func findEntry(entries []audit.Entry, predicate func(audit.Entry) bool) *audit.E
 
 // TestElicitationAudit_AllowOnce verifies that an "allow_once" choice produces
 // one elicitation entry whose parent_seq points at the command's audit entry.
+func TestElicitation_AllowOnceExecutes(t *testing.T) {
+	handler := &mockServerElicitationHandler{phase1Decision: "allow_once"}
+	client, _ := newElicitationClient(t, handler)
+	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "doit_execute",
+			Arguments: map[string]any{"command": "printf approved-fixture", "cwd": t.TempDir()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data struct{ Stdout string }
+	if err := json.Unmarshal([]byte(extractText(t, result)), &data); err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError || data.Stdout != "approved-fixture" {
+		t.Fatalf("approved command did not run: %s", extractText(t, result))
+	}
+}
+
 func TestElicitationAudit_AllowOnce(t *testing.T) {
 	handler := &mockServerElicitationHandler{phase1Decision: "allow_once"}
 	client, auditPath := newElicitationClient(t, handler)
@@ -173,7 +195,7 @@ func TestElicitationAudit_AllowOnce(t *testing.T) {
 	_, err := client.CallTool(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
-			Arguments: map[string]any{"command": "git push"},
+			Arguments: map[string]any{"command": "git push", "cwd": t.TempDir()},
 		},
 	})
 	if err != nil {
@@ -225,7 +247,7 @@ func TestElicitationAudit_AllowAlways_ProducesPhase1AndPhase2(t *testing.T) {
 	_, err := client.CallTool(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
-			Arguments: map[string]any{"command": "git push"},
+			Arguments: map[string]any{"command": "git push", "cwd": t.TempDir()},
 		},
 	})
 	if err != nil {
@@ -308,7 +330,7 @@ func TestElicitationAudit_ProposalAccepted(t *testing.T) {
 	_, err = client.CallTool(ctx, mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
-			Arguments: map[string]any{"command": "git push"},
+			Arguments: map[string]any{"command": "git push", "cwd": t.TempDir()},
 		},
 	})
 	if err != nil {
@@ -359,7 +381,7 @@ func TestElicitationAudit_ParentSeqLinking(t *testing.T) {
 	client.CallTool(ctx, mcp.CallToolRequest{ //nolint:errcheck
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
-			Arguments: map[string]any{"command": "git push"},
+			Arguments: map[string]any{"command": "git push", "cwd": t.TempDir()},
 		},
 	})
 
@@ -381,5 +403,64 @@ func TestElicitationAudit_ParentSeqLinking(t *testing.T) {
 	}
 	if linkedEntry.Pipeline == "rm -rf /" {
 		t.Error("elicitation should not link to the rm -rf / entry")
+	}
+}
+
+// 🎯T43: the human's decision is part of the record. If it cannot be
+// written, the tool result says so instead of reporting plain success.
+func TestElicitation_AuditFailureIsReported(t *testing.T) {
+	for _, decision := range []string{"allow_once", "deny"} {
+		t.Run(decision, func(t *testing.T) {
+			client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: decision})
+			if err := os.RemoveAll(auditPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(auditPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{
+					Name:      "doit_execute",
+					Arguments: map[string]any{"command": "printf approved-fixture", "cwd": t.TempDir()},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var text strings.Builder
+			for _, c := range result.Content {
+				if tc, ok := c.(mcp.TextContent); ok {
+					text.WriteString(tc.Text)
+				}
+			}
+			if !result.IsError || !strings.Contains(text.String(), "record elicitation") {
+				t.Fatalf("missing elicitation record not reported: error=%v %s", result.IsError, text.String())
+			}
+		})
+	}
+}
+
+// A command that ran and succeeded but whose record could not be written
+// reports its own exit code with a separate audit_error, so the agent
+// neither takes it for a failure (and runs it again) nor for a clean run.
+func TestExecuteReportsAuditErrorWithRealExitCode(t *testing.T) {
+	client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: "allow_once"})
+	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "doit_execute",
+			Arguments: map[string]any{"command": "mv " + auditPath + " " + auditPath + ".moved", "cwd": t.TempDir()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	for _, c := range result.Content {
+		if tc, ok := c.(mcp.TextContent); ok {
+			text.WriteString(tc.Text)
+		}
+	}
+	if !result.IsError || !strings.Contains(text.String(), `"exit_code": 0`) || !strings.Contains(text.String(), `"audit_error"`) {
+		t.Fatalf("want exit_code 0 with an audit_error, marked as an error: error=%v %s", result.IsError, text.String())
 	}
 }

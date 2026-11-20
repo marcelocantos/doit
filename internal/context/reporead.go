@@ -6,9 +6,12 @@ package context
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 )
 
 // AllowedFiles is the hardcoded allowlist of files that the gatekeeper may
@@ -27,44 +30,102 @@ var AllowedFiles = []string{
 	"Cargo.toml",
 	"pyproject.toml",
 	"CLAUDE.md",
+	"AGENTS.md", // CLAUDE.md is often a symlink to it
 	".doit/config.yaml",
 }
 
 // ReadRepoFile reads filename from projectRoot, but only if filename is in
 // AllowedFiles. Returns an error if the file is not in the allowlist or
 // cannot be read.
-//
-// Security notes:
-//   - filename must not contain path separators or ".." components; if it does,
-//     the function returns an error rather than silently resolving the path.
-//   - The resolved path is verified to remain within projectRoot.
 func ReadRepoFile(projectRoot, filename string) ([]byte, error) {
-	// Reject filenames with suspicious path components.
-	if strings.ContainsRune(filename, os.PathSeparator) && filename != ".doit/config.yaml" {
-		return nil, fmt.Errorf("doit: repo read: %q: path separators not allowed (use bare filename)", filename)
+	path, err := ResolveProjectRoot(projectRoot)
+	if err != nil {
+		return nil, err
 	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, fmt.Errorf("doit: open project root: %w", err)
+	}
+	defer root.Close()
+	return ReadRootFile(root, filename)
+}
 
-	// Validate against allowlist.
-	allowed := false
-	for _, a := range AllowedFiles {
-		if filename == a {
-			allowed = true
-			break
-		}
+// ResolveProjectRoot canonicalizes a host-configured project directory.
+func ResolveProjectRoot(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("doit: find absolute project root: %w", err)
 	}
-	if !allowed {
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("doit: resolve project root: %w", err)
+	}
+	return resolved, nil
+}
+
+// ReadRootFile reads an allowlisted repository file through a pinned root.
+// The root was opened on its canonical path by the caller.
+//
+// Both the requested name and the name it resolves to must be on the
+// allowlist, so go.mod -> .env inside the root is refused as well as
+// go.mod -> /etc/passwd. The file is then opened through the pinned root
+// without blocking, and must still be the regular, non-symlink file at
+// the resolved path; a symlink swapped in after resolution is refused.
+func ReadRootFile(root *os.Root, filename string) ([]byte, error) {
+	if !slices.Contains(AllowedFiles, filename) {
 		return nil, fmt.Errorf("doit: repo read: %q: not in allowlist", filename)
 	}
 
-	// Resolve the full path and confirm it stays within projectRoot.
-	full := filepath.Join(projectRoot, filepath.FromSlash(filename))
-	clean := filepath.Clean(full)
-	rootClean := filepath.Clean(projectRoot)
-	if !strings.HasPrefix(clean, rootClean+string(os.PathSeparator)) && clean != rootClean {
+	resolved, err := filepath.EvalSymlinks(filepath.Join(root.Name(), filepath.FromSlash(filename)))
+	if err != nil {
+		return nil, fmt.Errorf("doit: resolve repo file: %w", err)
+	}
+	rel, err := filepath.Rel(root.Name(), resolved)
+	if err != nil || !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("doit: repo read: %q: path escapes project root", filename)
 	}
+	if !slices.Contains(AllowedFiles, filepath.ToSlash(rel)) {
+		return nil, fmt.Errorf("doit: repo read: %q: resolves to %q, which is not in allowlist", filename, filepath.ToSlash(rel))
+	}
+	return readResolved(root, rel)
+}
 
-	data, err := os.ReadFile(clean)
+// readResolved opens rel, a symlink-free path inside root, and returns
+// its contents if it is still that regular file once open.
+func readResolved(root *os.Root, rel string) ([]byte, error) {
+	// O_NONBLOCK: a FIFO must not hang the caller before the type check.
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("doit: repo read: %w", err)
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("doit: repo read: %w", err)
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("doit: repo read: %q is not a regular file", filepath.ToSlash(rel))
+	}
+	// The open followed whatever was at rel when it ran. Check, after the
+	// open, that every component is still a real directory or file and
+	// that the final one is the file we hold.
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("doit: repo read: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("doit: repo read: %q changed while it was read", filepath.ToSlash(rel))
+		}
+	}
+	current, err := root.Lstat(rel)
+	if err != nil {
+		return nil, fmt.Errorf("doit: repo read: %w", err)
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+		return nil, fmt.Errorf("doit: repo read: %q changed while it was read", filepath.ToSlash(rel))
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("doit: repo read: %w", err)
 	}

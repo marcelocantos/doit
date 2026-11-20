@@ -7,19 +7,27 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"slices"
+	"maps"
 	"sync"
 	"time"
 )
 
 const DefaultTokenTTL = 10 * time.Minute
 
-// TokenEntry holds metadata for an issued approval token.
+// TokenScope binds human approval to a single execution request.
+type TokenScope struct {
+	Command        string
+	Cwd            string
+	Env            map[string]string
+	TimeoutSeconds int
+}
+
+// TokenEntry holds metadata for a human approval.
 type TokenEntry struct {
-	Command   string
-	Args      []string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	TokenScope
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	humanApproved bool
 }
 
 // TokenStore manages time-limited, single-use approval tokens.
@@ -36,9 +44,9 @@ func NewTokenStore(ttl time.Duration) *TokenStore {
 	}
 }
 
-// Issue generates a new approval token for the given command and args.
-// Returns a hex-encoded 128-bit random token string.
-func (s *TokenStore) Issue(command string, args []string) (string, error) {
+// IssueHumanApproval records a positive decision from the trusted human
+// approval callback. Policy evaluation cannot issue tokens.
+func (s *TokenStore) IssueHumanApproval(scope TokenScope) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -46,12 +54,13 @@ func (s *TokenStore) Issue(command string, args []string) (string, error) {
 	token := hex.EncodeToString(raw[:])
 
 	now := time.Now()
+	scope.Env = maps.Clone(scope.Env)
 	s.mu.Lock()
 	s.tokens[token] = &TokenEntry{
-		Command:   command,
-		Args:      args,
-		CreatedAt: now,
-		ExpiresAt: now.Add(s.ttl),
+		TokenScope:    scope,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(s.ttl),
+		humanApproved: true,
 	}
 	s.mu.Unlock()
 
@@ -60,14 +69,30 @@ func (s *TokenStore) Issue(command string, args []string) (string, error) {
 
 // Validate checks the token and consumes it (single-use). Returns the entry on success.
 // It also purges any expired tokens to keep the store bounded.
-func (s *TokenStore) Validate(token string, args []string) (*TokenEntry, error) {
+func (s *TokenStore) Validate(token string, scope TokenScope) (*TokenEntry, error) {
+	return s.check(token, scope, true, true)
+}
+
+// Peek checks whether the token authorizes the scope without consuming it.
+func (s *TokenStore) Peek(token string, scope TokenScope) error {
+	_, err := s.check(token, scope, true, false)
+	return err
+}
+
+// PeekCommand verifies a token's exact command without consuming it.
+func (s *TokenStore) PeekCommand(token, command string) error {
+	_, err := s.check(token, TokenScope{Command: command}, false, false)
+	return err
+}
+
+func (s *TokenStore) check(token string, scope TokenScope, matchContext, consume bool) (*TokenEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// Purge expired tokens inline (lock already held).
 	now := time.Now()
 	for tok, entry := range s.tokens {
-		if now.After(entry.ExpiresAt) {
+		if !now.Before(entry.ExpiresAt) {
 			delete(s.tokens, tok)
 		}
 	}
@@ -77,17 +102,17 @@ func (s *TokenStore) Validate(token string, args []string) (*TokenEntry, error) 
 		return nil, errors.New("unknown or expired approval token")
 	}
 
-	// Delete immediately — single use regardless of outcome.
-	delete(s.tokens, token)
-
-	if time.Now().After(entry.ExpiresAt) {
-		return nil, errors.New("approval token expired")
+	if !entry.humanApproved {
+		return nil, errors.New("approval token lacks human approval")
+	}
+	if entry.Command != scope.Command ||
+		matchContext && (entry.Cwd != scope.Cwd || entry.TimeoutSeconds != scope.TimeoutSeconds || !maps.Equal(entry.Env, scope.Env)) {
+		return nil, errors.New("approval token scope mismatch")
 	}
 
-	if !slices.Equal(args, entry.Args) {
-		return nil, errors.New("approval token args mismatch")
+	if consume {
+		delete(s.tokens, token)
 	}
-
 	return entry, nil
 }
 

@@ -9,6 +9,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,9 @@ type Options struct {
 	// looks for .doit/config.yaml in this directory and merges it with
 	// the global config using tighten-only semantics.
 	ProjectRoot string
+	// DisableProjectAutoAllow keeps project discovery and config overlays
+	// while requiring policy decisions for commands inferred from repo files.
+	DisableProjectAutoAllow bool
 }
 
 // Request describes a command to evaluate or execute.
@@ -71,8 +75,13 @@ type Result struct {
 	PolicyDecision string // "allow", "deny", "escalate", or "" if no policy
 	PolicyReason   string
 	PolicyRuleID   string
-	EscalateToken  string // non-empty when policy escalated, token for approval
-	AuditSeq       uint64 // seq number of the audit entry written for this execution (0 if no audit)
+	EscalateToken  string // deprecated; escalations never issue approval tokens
+	AuditSeq       uint64 // seq number of the audit entry written for this execution (0 if none was written)
+	// AuditError is set when this request's audit record could not be
+	// written. If the log was unusable before the command started, the
+	// command did not run (ExitCode 1, Stderr says "not run"). If it broke
+	// while the command ran, ExitCode is still the command's own.
+	AuditError string
 }
 
 // EvalResult is returned by Evaluate (dry-run, no execution).
@@ -98,6 +107,10 @@ type ScriptApprovalRequest struct {
 	ContentHash    string // "sha256:<hex>"
 	ContentPreview string // truncated preview for display
 	SizeBytes      int64  // script size on disk
+	// Args are the arguments this invocation passes to the script, after
+	// quote removal and exactly as they will be passed. Approval is by
+	// content; a later run with other arguments is not asked again.
+	Args []string
 }
 
 // WorkSession represents an active work session where L3 evaluations
@@ -123,17 +136,20 @@ type Engine struct {
 	policyL1   *policy.Level1
 	policyL2   *policy.Level2
 	policyL3   *policy.Level3
-	l3Fast     *llm.Client // fast triage client (sonnet)
-	l3Deep     *llm.Client // deep reasoning client (opus) — may be nil
 	tokenStore *policy.TokenStore
 	storePath  string
 	promoteCh  chan struct{}
 	projectCtx *doitctx.ProjectContext // discovered project context (may be nil)
 
-	projectRoot   string // normalised project root path (empty = no project context)
+	projectRoot string // canonical host-selected project directory
+	repoRoot    *os.Root
 
 	scriptStore   *script.Store
 	durationStore *policy.DurationStore
+
+	// beforeScriptRun, when set by a test, runs after the script gate has
+	// read and hashed a script and before its interpreter starts.
+	beforeScriptRun func()
 
 	l1Mu      sync.RWMutex
 	l2Mu      sync.RWMutex
@@ -149,7 +165,9 @@ type EngineOption func(*Engine)
 func WithLevel3(l3 *policy.Level3, ts *policy.TokenStore) EngineOption {
 	return func(e *Engine) {
 		e.policyL3 = l3
-		e.tokenStore = ts
+		if ts != nil {
+			e.tokenStore = ts
+		}
 	}
 }
 
@@ -170,10 +188,19 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 	}
 
 	// Per-project config overlay (tighten-only).
+	var repoRoot *os.Root
 	if opts.ProjectRoot != "" {
-		projCfg, err := config.LoadProject(opts.ProjectRoot)
+		rootPath, err := doitctx.ResolveProjectRoot(opts.ProjectRoot)
 		if err != nil {
-			return nil, fmt.Errorf("load project config: %w", err)
+			return nil, err
+		}
+		repoRoot, err = os.OpenRoot(rootPath)
+		if err != nil {
+			return nil, fmt.Errorf("open project root: %w", err)
+		}
+		projCfg, err := config.LoadProjectFromRoot(repoRoot)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("load project config: %w", err), repoRoot.Close())
 		}
 		cfg.MergeProject(projCfg)
 	}
@@ -183,10 +210,18 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 	cfg.ApplyTiers(reg)
 	cfg.ApplyRules(reg)
 
+	// The engine always has a logger. A log that is unusable now refuses
+	// each command with the reason until it is usable again; nothing runs
+	// unaudited, and no restart is needed after a repair.
 	logger, err := audit.NewLogger(cfg.Audit.Path, int64(cfg.Audit.MaxSizeMB)*1024*1024)
 	if err != nil {
-		log.Printf("doit: engine: audit logger: %v (continuing without audit)", err)
-		logger = nil
+		if repoRoot != nil {
+			err = errors.Join(err, repoRoot.Close())
+		}
+		return nil, fmt.Errorf("audit log: %w", err)
+	}
+	if err := logger.Check(); err != nil {
+		fmt.Fprintf(os.Stderr, "doit: audit log %s: %v (commands are refused until it is usable)\n", cfg.Audit.Path, err)
 	}
 
 	e := &Engine{
@@ -195,22 +230,16 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 		logger:        logger,
 		storePath:     cfg.Policy.Level2Path,
 		promoteCh:     make(chan struct{}, 1),
+		tokenStore:    policy.NewTokenStore(policy.DefaultTokenTTL),
 		scriptStore:   script.NewStore(""),
 		durationStore: policy.NewDurationStore(""),
 	}
 
-	// Discover project context from project root (best-effort; non-fatal).
-	if opts.ProjectRoot != "" {
-		e.projectCtx = doitctx.Discover(opts.ProjectRoot)
-		// Normalise the path so audit entries and duration keys are stable
-		// across relative vs. absolute invocations.
-		if abs, err := filepath.Abs(opts.ProjectRoot); err == nil {
-			e.projectRoot = abs
-		} else {
-			e.projectRoot = opts.ProjectRoot
-		}
+	if repoRoot != nil {
+		e.repoRoot = repoRoot
+		e.projectRoot = repoRoot.Name()
+		e.projectCtx = doitctx.Discover(e.projectRoot)
 	}
-
 
 	if e.storePath == "" {
 		e.storePath = policy.DefaultStorePath()
@@ -235,7 +264,7 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 		e.policyL1 = policy.NewLevel1WithStarlark(cfgRules, starlarkEval)
 
 		// Inject project-context-aware safe-command rules (🎯T13).
-		if e.projectCtx != nil && len(e.projectCtx.SafeCommands) > 0 {
+		if !opts.DisableProjectAutoAllow && e.projectCtx != nil && len(e.projectCtx.SafeCommands) > 0 {
 			e.policyL1.AddProjectContextRules(
 				string(e.projectCtx.Type),
 				e.projectCtx.SafeCommands,
@@ -272,8 +301,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 	// returns, there is no "L3 policy engine not available" window,
 	// and each prompt is stateless.
 	if cfg.Policy.Level3Enabled {
-		e.tokenStore = policy.NewTokenStore(policy.DefaultTokenTTL)
-
 		workDir := opts.ProjectRoot
 		if workDir == "" {
 			workDir, _ = os.Getwd()
@@ -291,7 +318,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 			DisallowTools:   "Bash,Read,Write,Edit,Glob,Grep",
 			SkipPermissions: true,
 		}
-		e.l3Fast = fastClient
 
 		deepModel := cfg.Policy.Level3Model
 		if deepModel == "" {
@@ -305,7 +331,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 				DisallowTools:   "Bash,Read,Write,Edit,Glob,Grep",
 				SkipPermissions: true,
 			}
-			e.l3Deep = deepClient
 			e.policyL3 = policy.NewLevel3(fastClient, deepClient)
 			log.Printf("doit: L3 ready (fast=%s, deep=%s)", fastModel, deepModel)
 		} else {
@@ -321,22 +346,12 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 	return e, nil
 }
 
-// Close shuts down engine resources. L3 clients are stateless
-// `claude -p` wrappers with nothing to clean up — Close just ends
-// any active work session.
+// Close releases the pinned project directory and ends any active work session.
 func (e *Engine) Close() {
 	e.EndSession("") // end any active session
-	e.l3Fast = nil
-	e.l3Deep = nil
-}
-
-// l3SessionClient returns the client to use for session interactions — the
-// deep model if available, otherwise the fast model.
-func (e *Engine) l3SessionClient() *llm.Client {
-	if e.l3Deep != nil {
-		return e.l3Deep
+	if e.repoRoot != nil {
+		e.repoRoot.Close()
 	}
-	return e.l3Fast
 }
 
 // StartSession begins a work session. During a session, the declared
@@ -430,6 +445,7 @@ type scriptGateOutcome struct {
 	Approved   bool                   // Applicable && content hash is in the approval store
 	Invocation *script.Invocation     // non-nil when Applicable
 	Hash       string                 // content hash when Applicable
+	Argv       []string               // runs exactly the hashed bytes, with the script path as $0
 	Approval   *ScriptApprovalRequest // non-nil when Applicable && !Approved
 	Err        error                  // set when detection or hashing failed
 }
@@ -437,10 +453,11 @@ type scriptGateOutcome struct {
 // runScriptGate inspects req and returns the outcome of the
 // content-hash gate. Never returns nil; check fields to interpret.
 func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
-	if req.Command == "" {
+	command := req.command()
+	if command == "" {
 		return scriptGateOutcome{}
 	}
-	inv, err := script.Detect(req.Command, req.Cwd)
+	inv, err := script.Detect(command, req.Cwd)
 	if err != nil {
 		return scriptGateOutcome{Applicable: true, Err: err}
 	}
@@ -448,9 +465,15 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 		return scriptGateOutcome{}
 	}
 
-	hash, err := script.Hash(inv.ResolvedPath)
+	// Read the file once. These bytes are previewed, hashed, approved
+	// and run; the path is not read again.
+	body, hash, err := script.Read(inv.ResolvedPath)
 	if err != nil {
 		return scriptGateOutcome{Applicable: true, Invocation: inv, Err: err}
+	}
+	argv, err := inv.Command(body)
+	if err != nil {
+		return scriptGateOutcome{Applicable: true, Invocation: inv, Hash: hash, Err: err}
 	}
 
 	existing, err := e.scriptStore.Lookup(hash)
@@ -463,14 +486,10 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 			Approved:   true,
 			Invocation: inv,
 			Hash:       hash,
+			Argv:       argv,
 		}
 	}
 
-	preview, _ := script.Preview(inv.ResolvedPath)
-	var size int64
-	if info, err := os.Stat(inv.ResolvedPath); err == nil {
-		size = info.Size()
-	}
 	return scriptGateOutcome{
 		Applicable: true,
 		Invocation: inv,
@@ -479,8 +498,9 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 			Interpreter:    inv.Interpreter,
 			Path:           inv.ResolvedPath,
 			ContentHash:    hash,
-			ContentPreview: preview,
-			SizeBytes:      size,
+			ContentPreview: script.PreviewBytes(body),
+			SizeBytes:      int64(len(body)),
+			Args:           inv.Args,
 		},
 	}
 }
@@ -524,7 +544,7 @@ func (e *Engine) Evaluate(ctx context.Context, req Request) *EvalResult {
 		}
 	}
 
-	result, _, _, _ := e.evaluatePolicy(ctx, args, req)
+	result, _, _, _ := e.evaluatePolicy(ctx, args, req, false)
 	if result == nil {
 		return &EvalResult{
 			Decision: "escalate",
@@ -552,7 +572,9 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 	}
 	if sg.Err != nil {
 		reason := scriptGateDenyReason(sg)
-		e.logScriptEvent(req, "deny", "script-hash-error", "", "", reason, 1)
+		if err := e.logScriptEvent(req, "deny", "script-hash-error", "", "", reason, 1); err != nil {
+			reason += "; " + err.Error()
+		}
 		if stderr != nil {
 			fmt.Fprintf(stderr, "doit: %s\n", reason)
 		}
@@ -567,7 +589,9 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 	}
 	if !sg.Approved {
 		reason := "unapproved script content — approve via doit_execute elicitation"
-		e.logScriptEvent(req, "escalate", "script-hash-pending", sg.Hash, sg.Invocation.ResolvedPath, reason, 1)
+		if err := e.logScriptEvent(req, "escalate", "script-hash-pending", sg.Hash, sg.Invocation.ResolvedPath, reason, 1); err != nil {
+			reason += "; " + err.Error()
+		}
 		if stderr != nil {
 			fmt.Fprintf(stderr, "doit: policy: %s\n", reason)
 		}
@@ -581,7 +605,22 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 		}, true
 	}
 
-	// Approved — record use, run the command, and audit with script fields.
+	// Approved. Nothing runs unless its record can be written.
+	if err := e.auditReady(); err != nil {
+		reason := "not run: " + err.Error()
+		if stderr != nil {
+			fmt.Fprintf(stderr, "doit: %s\n", reason)
+		}
+		return &Result{
+			ExitCode:       1,
+			Stderr:         "doit: " + reason,
+			PolicyLevel:    0,
+			PolicyDecision: "allow",
+			PolicyReason:   "script content previously approved",
+			PolicyRuleID:   "script-hash-matched",
+			AuditError:     err.Error(),
+		}, true
+	}
 	_ = e.scriptStore.RecordUse(sg.Hash)
 
 	ctx = policy.NewEvalContext(ctx, &policy.EvalInfo{
@@ -601,7 +640,7 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 	if stderr != nil {
 		errW = stderr
 	}
-	exitCode := e.runScriptCommand(ctx, req, sg, outW, errW)
+	exitCode, auditErr := e.runScriptCommand(ctx, req, sg, outW, errW)
 
 	res := &Result{
 		ExitCode:       exitCode,
@@ -609,6 +648,7 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 		PolicyDecision: "allow",
 		PolicyReason:   "script content previously approved",
 		PolicyRuleID:   "script-hash-matched",
+		AuditError:     auditErr,
 	}
 	if stdout == nil {
 		res.Stdout = stdoutBuf.String()
@@ -619,11 +659,12 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 	return res, true
 }
 
-// runScriptCommand runs an approved script invocation via sh -c and
+// runScriptCommand runs an approved script's hashed bytes and
 // writes an audit entry that carries the script hash and path.
-// Honours req.TimeoutSeconds the same way runShellCommand does.
-func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGateOutcome, stdout, stderr io.Writer) int {
-	cmdStr := req.Command
+// Honours req.TimeoutSeconds the same way runShellCommand does. The
+// second result reports a record that could not be written.
+func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGateOutcome, stdout, stderr io.Writer) (int, string) {
+	cmdStr := req.command()
 
 	ctx, cancel := withTimeoutIfSet(ctx, req.TimeoutSeconds)
 	defer cancel()
@@ -657,7 +698,11 @@ func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGat
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	if e.beforeScriptRun != nil {
+		e.beforeScriptRun()
+	}
+	// The interpreter receives the approved bytes, not the path.
+	cmd := exec.CommandContext(ctx, sg.Argv[0], sg.Argv[1:]...)
 	configureProcessGroup(cmd)
 	cmd.Stdout = outW
 	cmd.Stderr = errW
@@ -706,34 +751,34 @@ func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGat
 		}
 	}
 
-	if e.logger != nil {
-		opts := &audit.LogOptions{
-			PolicyLevel:   0,
-			PolicyResult:  "allow",
-			PolicyRuleID:  "script-hash-matched",
-			Justification: req.Justification,
-			SafetyArg:     req.SafetyArg,
-			ScriptHash:    sg.Hash,
-			ScriptPath:    sg.Invocation.ResolvedPath,
-			TimedOut:      timedOut,
-			ProjectRoot:   e.projectRoot,
-			StdoutExcerpt: stdoutExcerpt,
-			StderrExcerpt: stderrExcerpt,
-		}
-		if req.ExpectedDurationSeconds > 0 {
-			opts.ExpectedDuration = float64(req.ExpectedDurationSeconds) * 1000.0
-		}
-		_, _ = e.logger.Log(cmdStr, []string{sg.Invocation.Interpreter}, []string{"script"}, exitCode, errMsg, duration, req.Cwd, req.Retry, opts)
+	opts := &audit.LogOptions{
+		PolicyLevel:   0,
+		PolicyResult:  "allow",
+		PolicyRuleID:  "script-hash-matched",
+		Justification: req.Justification,
+		SafetyArg:     req.SafetyArg,
+		ScriptHash:    sg.Hash,
+		ScriptPath:    sg.Invocation.ResolvedPath,
+		ScriptArgs:    sg.Invocation.Args,
+		TimedOut:      timedOut,
+		ProjectRoot:   e.projectRoot,
+		StdoutExcerpt: stdoutExcerpt,
+		StderrExcerpt: stderrExcerpt,
 	}
-	return exitCode
+	if req.ExpectedDurationSeconds > 0 {
+		opts.ExpectedDuration = float64(req.ExpectedDurationSeconds) * 1000.0
+	}
+	if _, err := e.logAudit(cmdStr, []string{sg.Invocation.Interpreter}, []string{"script"}, exitCode, errMsg, duration, req.Cwd, req.Retry, opts); err != nil {
+		msg := ranUnrecorded(exitCode, err)
+		fmt.Fprintf(errW, "doit: %s\n", msg)
+		return exitCode, msg
+	}
+	return exitCode, ""
 }
 
 // logScriptEvent writes an audit entry for a script-gate denial or
 // escalation. No command is executed; duration is 0.
-func (e *Engine) logScriptEvent(req Request, decision, ruleID, hash, scriptPath, reason string, exitCode int) {
-	if e.logger == nil {
-		return
-	}
+func (e *Engine) logScriptEvent(req Request, decision, ruleID, hash, scriptPath, reason string, exitCode int) error {
 	opts := &audit.LogOptions{
 		PolicyLevel:   0,
 		PolicyResult:  decision,
@@ -743,7 +788,8 @@ func (e *Engine) logScriptEvent(req Request, decision, ruleID, hash, scriptPath,
 		ScriptHash:    hash,
 		ScriptPath:    scriptPath,
 	}
-	_, _ = e.logger.Log(req.Command, nil, nil, exitCode, reason, 0, req.Cwd, req.Retry, opts)
+	_, err := e.logAudit(req.command(), nil, nil, exitCode, reason, 0, req.Cwd, req.Retry, opts)
+	return err
 }
 
 // Execute evaluates policy and, if allowed, runs the command via sh -c.
@@ -754,82 +800,10 @@ func (e *Engine) Execute(ctx context.Context, req Request) *Result {
 		return res
 	}
 
-	args := req.args()
-
-	// Policy evaluation.
-	pResult, segments, tiers, l3ev := e.evaluatePolicy(ctx, args, req)
-
-	wasL3 := false
-	if pResult != nil {
-		if pResult.Decision == policy.Deny {
-			e.logPolicyResult(req, args, pResult, segments, tiers, 1, l3ev)
-			if pResult.Level == 3 {
-				go e.tryPromote()
-			}
-			return &Result{
-				ExitCode:       1,
-				Stderr:         fmt.Sprintf("doit: policy: %s", pResult.Reason),
-				PolicyLevel:    pResult.Level,
-				PolicyDecision: pResult.Decision.String(),
-				PolicyReason:   pResult.Reason,
-				PolicyRuleID:   pResult.RuleID,
-			}
-		}
-
-		if pResult.Decision == policy.Escalate && pResult.Level == 3 && e.tokenStore != nil {
-			e.logPolicyResult(req, args, pResult, segments, tiers, 1, l3ev)
-			token, tokenErr := e.tokenStore.Issue(strings.Join(args, " "), args)
-			if tokenErr != nil {
-				return &Result{
-					ExitCode: 2,
-					Stderr:   fmt.Sprintf("doit: token issue: %v", tokenErr),
-				}
-			}
-			stderrMsg := fmt.Sprintf("doit: policy escalation (Level 3): %s\napproval-token: %s\n",
-				pResult.Reason, token)
-			go e.tryPromote()
-			return &Result{
-				ExitCode:       1,
-				Stderr:         stderrMsg,
-				PolicyLevel:    pResult.Level,
-				PolicyDecision: pResult.Decision.String(),
-				PolicyReason:   pResult.Reason,
-				EscalateToken:  token,
-			}
-		}
-
-		wasL3 = pResult.Level == 3
-
-		ctx = policy.NewEvalContext(ctx, &policy.EvalInfo{
-			Level:         pResult.Level,
-			Decision:      pResult.Decision.String(),
-			RuleID:        pResult.RuleID,
-			Justification: req.Justification,
-			SafetyArg:     req.SafetyArg,
-			L3Evidence:    l3ev,
-		})
-	}
-
-	// Execute the command.
-	var stdoutBuf, stderrBuf bytes.Buffer
-	exitCode, auditSeq := e.runCommand(ctx, args, req, &stdoutBuf, &stderrBuf)
-
-	if wasL3 {
-		go e.tryPromote()
-	}
-
-	res := &Result{
-		ExitCode: exitCode,
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
-		AuditSeq: auditSeq,
-	}
-	if pResult != nil {
-		res.PolicyLevel = pResult.Level
-		res.PolicyDecision = pResult.Decision.String()
-		res.PolicyReason = pResult.Reason
-		res.PolicyRuleID = pResult.RuleID
-	}
+	var stdout, stderr bytes.Buffer
+	res := e.execute(ctx, req, &stdout, &stderr)
+	res.Stdout = stdout.String()
+	res.Stderr += stderr.String()
 	return res
 }
 
@@ -842,72 +816,59 @@ func (e *Engine) ExecuteStreaming(ctx context.Context, req Request, stdout, stde
 		return res
 	}
 
+	res := e.execute(ctx, req, stdout, stderr)
+	if res.Stderr != "" && stderr != nil {
+		fmt.Fprintln(stderr, res.Stderr)
+	}
+	res.Stderr = ""
+	return res
+}
+
+func (e *Engine) execute(ctx context.Context, req Request, stdout, stderr io.Writer) *Result {
 	args := req.args()
+	pResult, segments, tiers, l3ev := e.evaluatePolicy(ctx, args, req, true)
+	if pResult == nil {
+		pResult = &policy.Result{Decision: policy.Escalate, Reason: "no policy decision"}
+	}
 
-	pResult, segments, tiers, l3ev := e.evaluatePolicy(ctx, args, req)
-
-	wasL3 := false
-	if pResult != nil {
-		if pResult.Decision == policy.Deny {
-			e.logPolicyResult(req, args, pResult, segments, tiers, 1, l3ev)
-			if pResult.Level == 3 {
-				go e.tryPromote()
-			}
-			msg := fmt.Sprintf("doit: policy: %s", pResult.Reason)
-			fmt.Fprintln(stderr, msg)
-			return &Result{
-				ExitCode:       1,
-				PolicyLevel:    pResult.Level,
-				PolicyDecision: pResult.Decision.String(),
-				PolicyReason:   pResult.Reason,
-				PolicyRuleID:   pResult.RuleID,
-			}
+	res := &Result{
+		PolicyLevel:    pResult.Level,
+		PolicyDecision: pResult.Decision.String(),
+		PolicyReason:   pResult.Reason,
+		PolicyRuleID:   pResult.RuleID,
+	}
+	if l3ev != nil {
+		defer func() { go e.tryPromote() }()
+	}
+	if pResult.Decision != policy.Allow {
+		res.ExitCode = 1
+		res.Stderr = fmt.Sprintf("doit: policy: %s", pResult.Reason)
+		var auditErr error
+		res.AuditSeq, auditErr = e.logPolicyResult(req, pResult, segments, tiers, res.ExitCode, l3ev)
+		if auditErr != nil {
+			res.AuditError = auditErr.Error()
+			res.Stderr += "\ndoit: " + auditErr.Error()
 		}
-
-		if pResult.Decision == policy.Escalate && pResult.Level == 3 && e.tokenStore != nil {
-			e.logPolicyResult(req, args, pResult, segments, tiers, 1, l3ev)
-			token, tokenErr := e.tokenStore.Issue(strings.Join(args, " "), args)
-			if tokenErr != nil {
-				fmt.Fprintf(stderr, "doit: token issue: %v\n", tokenErr)
-				return &Result{ExitCode: 2}
-			}
-			fmt.Fprintf(stderr, "doit: policy escalation (Level 3): %s\napproval-token: %s\n",
-				pResult.Reason, token)
-			go e.tryPromote()
-			return &Result{
-				ExitCode:       1,
-				PolicyLevel:    pResult.Level,
-				PolicyDecision: pResult.Decision.String(),
-				PolicyReason:   pResult.Reason,
-				EscalateToken:  token,
-			}
-		}
-
-		wasL3 = pResult.Level == 3
-
-		ctx = policy.NewEvalContext(ctx, &policy.EvalInfo{
-			Level:         pResult.Level,
-			Decision:      pResult.Decision.String(),
-			RuleID:        pResult.RuleID,
-			Justification: req.Justification,
-			SafetyArg:     req.SafetyArg,
-			L3Evidence:    l3ev,
-		})
+		return res
 	}
 
-	exitCode, auditSeq := e.runCommand(ctx, args, req, stdout, stderr)
-
-	if wasL3 {
-		go e.tryPromote()
+	// Nothing runs unless its record can be written.
+	if err := e.auditReady(); err != nil {
+		res.ExitCode = 1
+		res.AuditError = err.Error()
+		res.Stderr = "doit: not run: " + err.Error()
+		return res
 	}
 
-	res := &Result{ExitCode: exitCode, AuditSeq: auditSeq}
-	if pResult != nil {
-		res.PolicyLevel = pResult.Level
-		res.PolicyDecision = pResult.Decision.String()
-		res.PolicyReason = pResult.Reason
-		res.PolicyRuleID = pResult.RuleID
-	}
+	ctx = policy.NewEvalContext(ctx, &policy.EvalInfo{
+		Level:         pResult.Level,
+		Decision:      res.PolicyDecision,
+		RuleID:        pResult.RuleID,
+		Justification: req.Justification,
+		SafetyArg:     req.SafetyArg,
+		L3Evidence:    l3ev,
+	})
+	res.ExitCode, res.AuditSeq, res.AuditError = e.runCommand(ctx, args, req, stdout, stderr)
 	return res
 }
 
@@ -986,6 +947,13 @@ func (e *Engine) ListCapabilities() []CapabilityInfo {
 	return result
 }
 
+// RotateAuditLog archives the audit log beside itself and starts a new
+// file chained to the archive. It returns the archive path, or "" when
+// there was nothing to rotate.
+func (e *Engine) RotateAuditLog() (string, error) {
+	return e.logger.Rotate()
+}
+
 // AuditPath returns the configured audit log path.
 func (e *Engine) AuditPath() string {
 	return e.cfg.Audit.Path
@@ -1026,9 +994,6 @@ func (e *Engine) DurationStorePath() string {
 // for tests and admin triggers; background refresh also fires
 // automatically alongside auto-promotion.
 func (e *Engine) LearnDurations() (int, error) {
-	if e.logger == nil {
-		return 0, nil
-	}
 	entries, err := audit.Tail(e.logger.Path(), durationLearnWindow)
 	if err != nil {
 		return 0, err
@@ -1050,38 +1015,37 @@ func (e *Engine) ApproveScript(hash, pathHint, justification string) (*script.Ap
 	if hash == "" {
 		return nil, fmt.Errorf("hash is required")
 	}
-	entry, err := e.scriptStore.Approve(hash, pathHint, justification)
-	if err != nil {
-		return nil, err
+	// Record the approval before it takes effect: an approval that cannot
+	// be audited is not granted.
+	opts := &audit.LogOptions{
+		PolicyLevel:   0,
+		PolicyResult:  "allow",
+		PolicyRuleID:  "script-hash-approved",
+		Justification: justification,
+		ScriptHash:    hash,
+		ScriptPath:    pathHint,
 	}
-	if e.logger != nil {
-		opts := &audit.LogOptions{
-			PolicyLevel:   0,
-			PolicyResult:  "allow",
-			PolicyRuleID:  "script-hash-approved",
-			Justification: justification,
-			ScriptHash:    hash,
-			ScriptPath:    pathHint,
-		}
-		_, _ = e.logger.Log("<script-approval>", []string{"script"}, []string{"script"}, 0, "", 0, "", false, opts)
+	if _, err := e.logAudit("<script-approval>", []string{"script"}, []string{"script"}, 0, "", 0, "", false, opts); err != nil {
+		return nil, fmt.Errorf("approval not recorded: %w", err)
 	}
-	return entry, nil
+	return e.scriptStore.Approve(hash, pathHint, justification)
 }
 
 // RevokeScriptApproval removes an approval for the given content hash.
-// Returns an error if no such approval exists.
+// Returns an error if no such approval exists, or if the revocation took
+// effect but could not be audited.
 func (e *Engine) RevokeScriptApproval(hash string) error {
 	if err := e.scriptStore.Revoke(hash); err != nil {
 		return err
 	}
-	if e.logger != nil {
-		opts := &audit.LogOptions{
-			PolicyLevel:  0,
-			PolicyResult: "deny",
-			PolicyRuleID: "script-hash-revoked",
-			ScriptHash:   hash,
-		}
-		_, _ = e.logger.Log("<script-revocation>", []string{"script"}, []string{"script"}, 0, "", 0, "", false, opts)
+	opts := &audit.LogOptions{
+		PolicyLevel:  0,
+		PolicyResult: "deny",
+		PolicyRuleID: "script-hash-revoked",
+		ScriptHash:   hash,
+	}
+	if _, err := e.logAudit("<script-revocation>", []string{"script"}, []string{"script"}, 0, "", 0, "", false, opts); err != nil {
+		return fmt.Errorf("approval revoked, but %w", err)
 	}
 	return nil
 }
@@ -1142,21 +1106,35 @@ func (e *Engine) ProjectContext() *doitctx.ProjectContext {
 	return e.projectCtx
 }
 
+// ReadRepoFile reads an allowlisted file from the engine's project root.
+// A caller-provided root is an assertion about the configured root.
+func (e *Engine) ReadRepoFile(root, filename string) ([]byte, error) {
+	if e.repoRoot == nil {
+		return nil, errors.New("engine project root is not configured")
+	}
+	if root != "" {
+		resolved, err := doitctx.ResolveProjectRoot(root)
+		if err != nil {
+			return nil, err
+		}
+		if resolved != e.projectRoot {
+			return nil, errors.New("project_root does not match the engine project root")
+		}
+	}
+	return doitctx.ReadRootFile(e.repoRoot, filename)
+}
+
 // LogElicitationEntry writes an elicitation audit entry (Phase 1 or Phase 2)
 // to the audit chain. Returns the assigned sequence number. The parentSeq
 // field in opts should be set to the AuditSeq of the originating command entry
 // so postmortem can reconstruct the elicitation → promotion → future-decisions
 // chain.
 func (e *Engine) LogElicitationEntry(opts *audit.LogOptions) (uint64, error) {
-	if e.logger == nil {
-		return 0, nil
-	}
 	pipeline := "<elicitation>"
 	if opts.ProposedRuleSource != "" {
 		pipeline = "<elicitation-promotion>"
 	}
-	seq, err := e.logger.Log(pipeline, nil, nil, 0, "", 0, "", false, opts)
-	return seq, err
+	return e.logAudit(pipeline, nil, nil, 0, "", 0, "", false, opts)
 }
 
 // RecordDecision adds a learned policy entry (L2) for a specific command
@@ -1179,7 +1157,7 @@ func (e *Engine) RecordDecision(command, decision string) error {
 
 	now := time.Now().UTC()
 	entry := policy.PolicyEntry{
-		ID:          fmt.Sprintf("user-%s-%d", cap, now.UnixMilli()),
+		ID:          fmt.Sprintf("user-%s-%s", cap, rand.Text()),
 		Description: fmt.Sprintf("User %s for %s", decision, command),
 		Match: policy.MatchCriteria{
 			Cap:    cap,
@@ -1201,9 +1179,17 @@ func (e *Engine) RecordDecision(command, decision string) error {
 		return fmt.Errorf("append policy entry: %w", err)
 	}
 	if added > 0 {
-		e.reloadL2()
+		return e.reloadL2()
 	}
 	return nil
+}
+
+// DeletePolicyEntry removes an entry and refreshes the live L2 snapshot.
+func (e *Engine) DeletePolicyEntry(id string) error {
+	if err := policy.DeleteEntry(e.storePath, id); err != nil {
+		return err
+	}
+	return e.reloadL2()
 }
 
 // RuleProposal describes a proposed Starlark rule at a specific generality.
@@ -1497,16 +1483,46 @@ func upperFirst(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// ValidateApproval checks an approval token. Returns nil on success.
-func (e *Engine) ValidateApproval(token string, args []string) error {
+// IssueHumanApproval is for trusted hosts after a human approves execution.
+// The host must obtain the decision through a channel the agent cannot answer
+// on the user's behalf.
+func (e *Engine) IssueHumanApproval(req Request) (string, error) {
 	if e.tokenStore == nil {
-		return fmt.Errorf("approval tokens not enabled (L3 disabled)")
+		return "", errors.New("approval tokens not enabled")
 	}
-	_, err := e.tokenStore.Validate(token, args)
-	return err
+	scope, err := req.approvalScope()
+	if err != nil {
+		return "", err
+	}
+	return e.tokenStore.IssueHumanApproval(scope)
+}
+
+// ValidateApproval checks an approval token for an args-based request
+// without consuming it.
+func (e *Engine) ValidateApproval(token string, args []string) error {
+	return e.ValidateCommandApproval(token, strings.Join(args, " "))
+}
+
+// ValidateCommandApproval checks an approval token for the exact shell command
+// without consuming it. Execute also checks the execution scope.
+func (e *Engine) ValidateCommandApproval(token, command string) error {
+	if e.tokenStore == nil {
+		return errors.New("approval tokens not enabled")
+	}
+	return e.tokenStore.PeekCommand(token, command)
 }
 
 // --- internal ---
+
+// command is the exact string that policy evaluates and the shell runs.
+// Args, when set, take precedence over Command for both, so a caller
+// cannot have one command evaluated and a different one executed.
+func (req Request) command() string {
+	if len(req.Args) > 0 {
+		return strings.Join(req.Args, " ")
+	}
+	return req.Command
+}
 
 func (req *Request) args() []string {
 	if len(req.Args) > 0 {
@@ -1518,14 +1534,35 @@ func (req *Request) args() []string {
 	return nil
 }
 
-func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request) (result *policy.Result, segments, tiers []string, l3ev *policy.CascadeEvidence) {
+func (req Request) approvalScope() (policy.TokenScope, error) {
+	command := req.command()
+	if strings.TrimSpace(command) == "" {
+		return policy.TokenScope{}, errors.New("empty approval command")
+	}
+	cwd, err := filepath.Abs(req.Cwd)
+	if err != nil {
+		return policy.TokenScope{}, fmt.Errorf("resolve approval working directory: %w", err)
+	}
+	return policy.TokenScope{Command: command, Cwd: cwd, Env: req.Env, TimeoutSeconds: req.TimeoutSeconds}, nil
+}
+
+func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request, consumeApproval bool) (result *policy.Result, segments, tiers []string, l3ev *policy.CascadeEvidence) {
 	if len(args) == 0 {
 		return nil, nil, nil, nil
 	}
 
 	// Token validation first.
-	if req.Approved != "" && e.tokenStore != nil {
-		_, err := e.tokenStore.Validate(req.Approved, args)
+	if req.Approved != "" {
+		scope, err := req.approvalScope()
+		if err == nil {
+			if e.tokenStore == nil {
+				err = errors.New("approval tokens not enabled")
+			} else if consumeApproval {
+				_, err = e.tokenStore.Validate(req.Approved, scope)
+			} else {
+				err = e.tokenStore.Peek(req.Approved, scope)
+			}
+		}
 		if err != nil {
 			return &policy.Result{
 				Decision: policy.Deny,
@@ -1533,6 +1570,18 @@ func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request)
 				Reason:   fmt.Sprintf("invalid approval token: %v", err),
 				RuleID:   "approval-token",
 			}, nil, nil, nil
+		}
+		// A human approval replaces escalation and bypassable rules, as
+		// --retry does, but never a permanent L1 deny. The elicitation
+		// prompt is not offered for those, so no human was asked.
+		e.l1Mu.RLock()
+		l1 := e.policyL1
+		e.l1Mu.RUnlock()
+		if l1 != nil {
+			permanent := l1.Evaluate(&policy.Request{Command: req.command(), Cwd: req.Cwd, Retry: true})
+			if permanent.Decision == policy.Deny && !permanent.Bypassable {
+				return permanent, nil, nil, nil
+			}
 		}
 		return &policy.Result{
 			Decision: policy.Allow,
@@ -1554,13 +1603,8 @@ func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request)
 	segments = append(segments, capName)
 	tiers = append(tiers, tier.String())
 
-	cmdStr := req.Command
-	if cmdStr == "" {
-		cmdStr = strings.Join(args, " ")
-	}
-
 	policyReq := &policy.Request{
-		Command:                 cmdStr,
+		Command:                 req.command(),
 		Cwd:                     req.Cwd,
 		Retry:                   req.Retry,
 		Justification:           req.Justification,
@@ -1582,11 +1626,12 @@ func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request)
 		result = &policy.Result{Decision: policy.Escalate, Level: 1, Reason: "L1 disabled"}
 	}
 
-	// L2: learned patterns.
-	if result.Decision == policy.Escalate && e.policyL2 != nil {
-		e.l2Mu.RLock()
-		result = e.policyL2.Evaluate(policyReq)
-		e.l2Mu.RUnlock()
+	// L2 snapshots are immutable once published.
+	e.l2Mu.RLock()
+	l2 := e.policyL2
+	e.l2Mu.RUnlock()
+	if result.Decision == policy.Escalate && l2 != nil {
+		result = l2.Evaluate(policyReq)
 	}
 
 	// Duration anomaly sanity check (L2-scope) — fires when the request
@@ -1628,19 +1673,16 @@ func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request)
 	return result, segments, tiers, l3ev
 }
 
-func (e *Engine) runCommand(ctx context.Context, args []string, req Request, stdout, stderr io.Writer) (int, uint64) {
+func (e *Engine) runCommand(ctx context.Context, args []string, req Request, stdout, stderr io.Writer) (int, uint64, string) {
 	return e.runShellCommand(ctx, args, req, stdout, stderr)
 }
 
-// runShellCommand executes a command via sh -c, propagating exit codes.
-// When args is non-empty, they are joined to form the command string.
+// runShellCommand executes req.command() via sh -c, propagating exit codes.
 // Honours req.TimeoutSeconds: when > 0, the process is killed on expiry
-// via context cancellation.
-func (e *Engine) runShellCommand(ctx context.Context, args []string, req Request, stdout, stderr io.Writer) (int, uint64) {
-	cmdStr := req.Command
-	if len(args) > 0 {
-		cmdStr = strings.Join(args, " ")
-	}
+// via context cancellation. The third result reports a record that could
+// not be written.
+func (e *Engine) runShellCommand(ctx context.Context, args []string, req Request, stdout, stderr io.Writer) (int, uint64, string) {
+	cmdStr := req.command()
 
 	ctx, cancel := withTimeoutIfSet(ctx, req.TimeoutSeconds)
 	defer cancel()
@@ -1736,8 +1778,34 @@ func (e *Engine) runShellCommand(ctx context.Context, args []string, req Request
 		}
 	}
 
-	seq := e.logExecutionWithExcerpts(ctx, cmdStr, nil, nil, exitCode, errMsg, duration, req, timedOut, stdoutExcerpt, stderrExcerpt)
-	return exitCode, seq
+	seq, auditErr := e.logExecutionWithExcerpts(ctx, cmdStr, nil, nil, exitCode, errMsg, duration, req, timedOut, stdoutExcerpt, stderrExcerpt)
+	if auditErr != nil {
+		msg := ranUnrecorded(exitCode, auditErr)
+		if stderr != nil {
+			fmt.Fprintf(stderr, "doit: %s\n", msg)
+		}
+		return exitCode, seq, msg
+	}
+	return exitCode, seq, ""
+}
+
+// ranUnrecorded describes a command that ran but whose record could not be
+// written: the log broke while it ran (auditReady checked it before). The
+// exit code stays the command's own, so a caller does not mistake a
+// command that succeeded for one that failed and run it again.
+func ranUnrecorded(exitCode int, err error) string {
+	return fmt.Sprintf("the command ran (exit %d) but its audit record was not written: %v", exitCode, err)
+}
+
+// auditReady checks, before an operation that must not happen unaudited,
+// that the audit log can be extended.
+func (e *Engine) auditReady() error {
+	if err := e.logger.Check(); err != nil {
+		err = fmt.Errorf("audit log %s: %w", e.logger.Path(), err)
+		fmt.Fprintf(os.Stderr, "doit: %v\n", err)
+		return err
+	}
+	return nil
 }
 
 // timeoutExitCode is returned when doit kills a process after its
@@ -1754,14 +1822,7 @@ func withTimeoutIfSet(ctx context.Context, seconds int) (context.Context, contex
 	return context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
 }
 
-func (e *Engine) logExecution(ctx context.Context, cmdStr string, segments, tiers []string, exitCode int, errMsg string, duration time.Duration, req Request, timedOut bool) uint64 {
-	return e.logExecutionWithExcerpts(ctx, cmdStr, segments, tiers, exitCode, errMsg, duration, req, timedOut, "", "")
-}
-
-func (e *Engine) logExecutionWithExcerpts(ctx context.Context, cmdStr string, segments, tiers []string, exitCode int, errMsg string, duration time.Duration, req Request, timedOut bool, stdoutExcerpt, stderrExcerpt string) uint64 {
-	if e.logger == nil {
-		return 0
-	}
+func (e *Engine) logExecutionWithExcerpts(ctx context.Context, cmdStr string, segments, tiers []string, exitCode int, errMsg string, duration time.Duration, req Request, timedOut bool, stdoutExcerpt, stderrExcerpt string) (uint64, error) {
 	opts := &audit.LogOptions{}
 	if info := policy.EvalFromContext(ctx); info != nil {
 		opts.PolicyLevel = info.Level
@@ -1781,14 +1842,10 @@ func (e *Engine) logExecutionWithExcerpts(ctx context.Context, cmdStr string, se
 	opts.ProjectRoot = e.projectRoot
 	opts.StdoutExcerpt = stdoutExcerpt
 	opts.StderrExcerpt = stderrExcerpt
-	seq, _ := e.logger.Log(cmdStr, segments, tiers, exitCode, errMsg, duration, req.Cwd, req.Retry, opts)
-	return seq
+	return e.logAudit(cmdStr, segments, tiers, exitCode, errMsg, duration, req.Cwd, req.Retry, opts)
 }
 
-func (e *Engine) logPolicyResult(req Request, args []string, result *policy.Result, segments, tiers []string, exitCode int, l3ev *policy.CascadeEvidence) {
-	if e.logger == nil {
-		return
-	}
+func (e *Engine) logPolicyResult(req Request, result *policy.Result, segments, tiers []string, exitCode int, l3ev *policy.CascadeEvidence) (uint64, error) {
 	opts := &audit.LogOptions{
 		PolicyLevel:   result.Level,
 		PolicyResult:  result.Decision.String(),
@@ -1800,16 +1857,23 @@ func (e *Engine) logPolicyResult(req Request, args []string, result *policy.Resu
 		opts.L3Fast = l3ev.Fast
 		opts.L3Deep = l3ev.Deep
 	}
-	_, _ = e.logger.Log(
-		strings.Join(args, " "),
-		segments, tiers,
-		exitCode, result.Reason,
-		0, req.Cwd, req.Retry, opts,
-	)
+	return e.logAudit(req.command(), segments, tiers, exitCode, result.Reason, 0, req.Cwd, req.Retry, opts)
+}
+
+// logAudit appends an entry and returns the failure for the caller to
+// report with its result. It is also printed on the server's stderr for
+// the operator, since an agent may discard the result.
+func (e *Engine) logAudit(command string, segments, tiers []string, exitCode int, message string, elapsed time.Duration, cwd string, retry bool, opts *audit.LogOptions) (uint64, error) {
+	seq, err := e.logger.Log(command, segments, tiers, exitCode, message, elapsed, cwd, retry, opts)
+	if err != nil {
+		err = fmt.Errorf("audit log %s: %w", e.logger.Path(), err)
+		fmt.Fprintf(os.Stderr, "doit: %v\n", err)
+	}
+	return seq, err
 }
 
 func (e *Engine) tryPromote() {
-	if e.logger == nil || e.storePath == "" {
+	if e.storePath == "" {
 		return
 	}
 	select {
@@ -1843,7 +1907,9 @@ func (e *Engine) tryPromote() {
 	}
 	if added > 0 {
 		log.Printf("doit: auto-promote: added %d new learned policy entries", added)
-		e.reloadL2()
+		if err := e.reloadL2(); err != nil {
+			log.Printf("doit: auto-promote: %v", err)
+		}
 	}
 
 	// Piggy-back duration learning on the same background firing.
@@ -1856,7 +1922,7 @@ func (e *Engine) tryPromote() {
 // same schedule as tryPromote (best-effort, fire-and-forget); failures
 // are logged but do not surface to the caller.
 func (e *Engine) tryLearnDurations() {
-	if e.logger == nil || e.durationStore == nil {
+	if e.durationStore == nil {
 		return
 	}
 	entries, err := audit.Tail(e.logger.Path(), durationLearnWindow)
@@ -1878,13 +1944,13 @@ func (e *Engine) tryLearnDurations() {
 // meaningful percentile estimates, small enough to stay cheap.
 const durationLearnWindow = 5000
 
-func (e *Engine) reloadL2() {
+func (e *Engine) reloadL2() error {
+	e.l2Mu.Lock()
+	defer e.l2Mu.Unlock()
 	entries, err := policy.LoadStore(e.storePath)
 	if err != nil {
-		log.Printf("doit: auto-promote: reload L2: %v", err)
-		return
+		return fmt.Errorf("reload L2: %w", err)
 	}
-	e.l2Mu.Lock()
 	e.policyL2 = policy.NewLevel2(entries)
-	e.l2Mu.Unlock()
+	return nil
 }

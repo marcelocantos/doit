@@ -47,6 +47,7 @@ Snapshot as of v0.9.0.
 |---|---|---|
 | `doit_audit_verify` | (none) | Stable |
 | `doit_audit_tail` | count (optional, default 20) | Stable |
+| `doit_audit_rotate` | (none) | Needs review |
 | `doit_audit_query` | policy_result, policy_level, rule_id, cwd_substring, project_root, since, until, exit_code, cap, command_substring, parent_seq, limit (default 20, max 200), latest (default false), include (l3/excerpts/elicitation) | Needs review |
 
 **Deployment and context**
@@ -70,8 +71,9 @@ Snapshot as of v0.9.0.
 | `Request` struct | Command, Args, Justification, SafetyArg, Cwd, Env, Approved, Retry, TimeoutSeconds, ExpectedDurationSeconds | Stable |
 | `policy.Request` struct | Command, Cwd, Retry, Justification, SafetyArg, ProjectType, TimeoutSeconds, ExpectedDurationSeconds | Stable |
 | `Result` struct | ExitCode, Stdout, Stderr, PolicyLevel, PolicyDecision, PolicyReason, PolicyRuleID, EscalateToken, AuditSeq | Stable |
+| `Result.AuditError` | string; set when the request's audit record could not be written | Needs review |
 | `EvalResult` struct | Decision, Level, Reason, RuleID, Bypassable, ScriptApproval | Stable |
-| `ScriptApprovalRequest` struct | Interpreter, Path, ContentHash, ContentPreview, SizeBytes | Needs review |
+| `ScriptApprovalRequest` struct | Interpreter, Path, ContentHash, ContentPreview, SizeBytes, Args | Needs review |
 | `Engine.ApproveScript(hash, pathHint, justification)` | `(*script.Approval, error)` | Needs review |
 | `Engine.RevokeScriptApproval(hash)` | `error` | Needs review |
 | `Engine.ListScriptApprovals()` | `([]script.Approval, error)` | Needs review |
@@ -80,6 +82,7 @@ Snapshot as of v0.9.0.
 | `Engine.LearnDurations()` | `(int, error)` | Needs review |
 | `Engine.ListCapabilities()` | `[]CapabilityInfo` | Stable |
 | `Engine.AuditPath()` | `string` | Stable |
+| `Engine.RotateAuditLog()` | `(archive string, error)` | Needs review |
 | `Engine.RecordDecision(command, decision)` | `error` | Fluid |
 | `Engine.LogElicitationEntry(opts)` | `(uint64, error)` | Fluid |
 | `Engine.ProposeRules(command, decision)` | `[]RuleProposal` | Fluid |
@@ -123,7 +126,7 @@ The `pipeline` field is `<elicitation>` for Phase 1 entries and `<elicitation-pr
 | `tiers.write` | bool | `true` | Stable |
 | `tiers.dangerous` | bool | `false` | Stable |
 | `audit.path` | string | `~/.local/share/doit/audit.jsonl` | Stable |
-| `audit.max_size_mb` | int | `100` | Stable |
+| `audit.max_size_mb` | int | `100`; the size at which the log rotates (0 = never). Until 2026-11 a full log stopped recording | Needs review |
 | `audit.l3_max_chars` | int | `16384` | Needs review |
 | `audit.capture_output` | string | `"on_failure"` | Needs review |
 | `audit.output_excerpt_bytes` | int | `4096` | Needs review |
@@ -146,6 +149,7 @@ The `pipeline` field is `<elicitation>` for Phase 1 entries and `<elicitation-pr
 | Tighten-only tiers (can disable, cannot enable) | Stable |
 | Additive rules (can add, cannot remove global rules) | Stable |
 | Discovered via `Options.ProjectRoot` | Stable |
+| The stdio server sets the project root to its startup working directory | Stable |
 
 ### Starlark rule contract (`.star` files)
 
@@ -199,6 +203,7 @@ collapses the cascade to a single-tier.
 | Safety argument | `safety_arg` | string (omitempty) | Stable |
 | Script content hash | `script_hash` | string (omitempty) | Needs review |
 | Script path | `script_path` | string (omitempty) | Needs review |
+| Script arguments | `script_args` | []string (omitempty): the arguments a gated script ran with | Needs review |
 | Expected duration | `expected_duration_ms` | float64 (omitempty) | Needs review |
 | Timed out | `timed_out` | bool (omitempty) | Needs review |
 | L3 fast-tier evidence | `l3_fast` | L3Evidence object (omitempty) | Needs review |
@@ -212,7 +217,20 @@ collapses the cascade to a single-tier.
 | Proposed rule ID | `proposed_rule_id` | string (omitempty) | Needs review |
 | stdout excerpt | `stdout_excerpt` | string (omitempty) | Needs review |
 | stderr excerpt | `stderr_excerpt` | string (omitempty) | Needs review |
+| Rotated from | `rotated_from` | string (omitempty): on the first entry of a rotated log, the archive's file name | Needs review |
+| Torn tail | `torn_tail` | object (omitempty): `offset`, `length`, `sha256`, `bytes` (base64, first 64 KiB) of an incomplete final line that was removed | Needs review |
 | Entry hash | `hash` | string (hex SHA-256) | Stable |
+
+### Audit log integrity
+
+| Surface | Behaviour | Stability |
+|---|---|---|
+| Fail closed | A command, an approved script, or a script approval does not run or take effect unless the audit log can be extended first. The refusal says why (`Result.AuditError`, `audit_error` in MCP results) and the engine retries the log on every request, so a repaired log needs no restart. There is no option to run unaudited | Needs review |
+| Record lost after the run | If the log breaks while a command runs, the result keeps the command's own exit code and sets `AuditError` / `audit_error` (the MCP result is an error) | Needs review |
+| Tampering | An append refuses when the file at the path is not the one the server last used (inode), is shorter than where it left off, no longer holds the entry it last saw (seq and hash), or has entries after it that do not continue the chain | Needs review |
+| Rotation | At `audit.max_size_mb`, or on `doit_audit_rotate`, the log is renamed to `<path>.<last seq>` and the new file starts with a `<audit-rotate>` entry carrying `rotated_from`. Running servers follow it without a restart. doit never deletes archives. Rotating by moving or truncating the file is treated as tampering | Needs review |
+| Torn tail | A final line with no newline (a writer stopped part-way through an append) is removed by the next writer and recorded in a `<audit-torn-tail>` entry with the removed bytes | Needs review |
+| Verify | `doit_audit_verify` checks the current file. A file that starts with a rotation record is checked against its archive when the archive is present: the archive's chain, the archives that archive names, and that the archive's last entry is the one the record follows. A deleted archive cannot be checked | Needs review |
 
 **L3Evidence object** (nested within `l3_fast` / `l3_deep`):
 
@@ -324,7 +342,10 @@ built-in capability is currently marked sensitive.
 | Detection scope | `bash\|sh\|zsh <path>`, `./path` with shell shebang; pipelines and compound commands fall through | Needs review |
 | Hash | SHA-256 over full file contents, prefixed `sha256:` | Stable |
 | Storage | `~/.config/doit/script-approvals.yaml` (per-user) | Needs review |
-| Trust model | Blanket content-trust; bypasses L1/L2/L3 for the outer invocation; inner commands run under `sh -c` unmediated | Needs review |
+| Trust model | Blanket content-trust; bypasses L1/L2/L3 for the outer invocation; inner commands run unmediated | Needs review |
+| Execution | The file is read once; the interpreter runs those bytes as `-c <bytes> <path> <args>` with `$0` = path as written. Scripts mentioning `BASH_SOURCE`, over 128 KiB, with NUL bytes, or starting with `-` or `+` are refused, as are interpreter options `-c`/`-s`/`-i`/`-o`/`-O` and long options | Needs review |
+| Arguments | Passed without a shell, after POSIX quote removal. A word the shell would expand (leading `~`, `*` `?` `[`, `{`, leading `#`, `$` or backquote inside double quotes) is refused before approval | Needs review |
+| Not covered by approval | Sourced files and programs the script runs, the interpreter found on `PATH`, its start-up files (`.zshenv`, `BASH_ENV`), arguments and environment | Needs review |
 | Audit rule IDs | `script-hash-approved`, `script-hash-matched`, `script-hash-pending`, `script-hash-revoked`, `script-hash-error` | Needs review |
 
 ### Learned duration statistics

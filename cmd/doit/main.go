@@ -76,7 +76,16 @@ func run() int {
 	// Suppress log output — MCP clients may interpret stderr as errors.
 	log.SetOutput(io.Discard)
 
-	eng, err := engine.New(engine.Options{ConfigPath: configPath})
+	projectRoot, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "doit: determine project root: %v\n", err)
+		return 1
+	}
+	eng, err := engine.New(engine.Options{
+		ConfigPath:              configPath,
+		ProjectRoot:             projectRoot,
+		DisableProjectAutoAllow: true,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "doit: %v\n", err)
 		return 1

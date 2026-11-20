@@ -91,6 +91,7 @@ automatically.
 |---|---|
 | `doit_audit_verify` | Verify audit log hash chain integrity |
 | `doit_audit_tail` | Show recent audit log entries |
+| `doit_audit_rotate` | Archive the audit log now; the new file continues the chain |
 | `doit_audit_query` | Filtered lookups for postmortem analysis (by result, level, rule, cwd, cap, time range, exit code, and more) |
 
 **Deployment and context**
@@ -162,9 +163,11 @@ rules:
 
 ### Per-project policy
 
-Projects can add a `.doit/config.yaml` that tightens global policy — it can
-add rules and disable tiers but cannot remove global rules or enable disabled
-tiers.
+The MCP server uses its startup working directory as the project root.
+Start it from the repository whose `.doit/config.yaml` and allowlisted files
+it should read. Project configuration can add deny rules to the global
+rules. Commands inferred from repository markers still go through policy
+evaluation.
 
 ## Shell-script content-hash approval
 
@@ -182,14 +185,60 @@ contents.
   user; keyed by content so they work across projects).
 
 Scope: the gate fires for `bash|sh|zsh <path>` and `./<path>` when
-the file has a shell shebang. Pipelines, compound commands, `bash -c`
-inline scripts, and non-shell interpreters (python, node) fall
-through to normal policy.
+the file has a shell shebang. Pipelines, compound commands and
+non-shell interpreters (python, node) fall through to normal policy.
+Interpreter options that take an argument or change where commands come
+from (`-s`, `-i`, `-o`, `-O`, long options) are refused.
+
+`bash -c '…'`, `sh -c '…'` and `zsh -c '…'` are refused on purpose:
+inline code is not a script file whose content can be approved, and the
+wrapper hides the real command from policy (L1 rules read the first
+word, so `bash -c 'rm -rf /'` would not meet the `rm` rule). doit
+already runs every command with `sh -c`, so send the inner command
+itself; policy then checks it like any other. For syntax `sh` lacks,
+put the code in a script file and approve its content.
+
+Arguments: the gate passes arguments to the script itself, with no shell
+in between, so it accepts only words the shell would pass unchanged.
+Quotes and backslashes work as in `sh`, including empty arguments
+(`""`). A word the shell would expand is refused before approval, with
+the word named: a leading `~`, a glob (`*`, `?`, `[`), a brace
+(`{a,b}`), a leading `#`, or `$` or a backquote inside double quotes.
+Quote the word to pass it literally (`'*.txt'`), or write out what it
+should expand to. The approval prompt shows the arguments the script
+will receive.
+
+Execution: doit reads the script once and runs exactly the bytes it
+hashed, as `<interpreter> [options] -c <bytes> <path> <args>`. Writing
+to the file after the check cannot change what runs, and `$0` is the
+path as you wrote it, so `dirname "$0"` finds the script's siblings.
+bash leaves `BASH_SOURCE` empty in this mode, so scripts that mention
+`BASH_SOURCE` are refused (use `$0`), as are scripts over 128 KiB,
+containing NUL bytes, or starting with `-` or `+` (the interpreter
+would read such a script as an option, not as code).
 
 Trust model: approving a script is blanket content-trust. Commands
 *inside* the script are not evaluated by the policy engine. Read the
 preview carefully before approving. Use `doit_approvals_list` to
 inspect and `doit_approvals_revoke` to rescind.
+
+What an approval does **not** cover. doit approves and runs the
+script's own bytes; everything else the run depends on is outside it:
+
+- **Files the script sources or runs** (`. ./lib.sh`, `source`, other
+  scripts and programs it calls), and anything it reads at run time,
+  including its own path (`exec "$0"`, `cat "$0"`).
+- **The interpreter.** `bash`, `sh` or `zsh` written without a path is
+  whichever one comes first on doit's `PATH`; a shebang's interpreter is
+  whatever is installed at that path. A different `bash` earlier on
+  `PATH` runs instead of the one you expect.
+- **The interpreter's start-up files.** zsh reads `/etc/zshenv` and
+  `~/.zshenv` (or `$ZDOTDIR/.zshenv`) before every script; bash reads
+  the file named by `BASH_ENV` when that is set in doit's environment.
+  macOS `sh` reads neither when running a script.
+- **Arguments and environment.** Approval is by content: later runs of
+  the same bytes with other arguments are not asked again. Each run's
+  arguments are recorded in the audit log (`script_args`).
 
 ## Time expectations
 
@@ -225,6 +274,32 @@ All three are skipped under `--retry`. Inspect the learned store via
 Every invocation is recorded in a hash-chained append-only log at
 `~/.local/share/doit/audit.jsonl`. Use `doit_audit_verify` to check integrity
 and `doit_audit_tail` to view recent entries.
+
+- **Nothing runs unaudited.** Before a command (or an approved script)
+  starts, doit checks that the log can be extended. If it cannot, the
+  command is refused with the reason in `audit_error`. The check repeats
+  on every request, so once the log is fixed commands run again without
+  restarting doit. If the log breaks *while* a command runs, the result
+  keeps the command's own exit code and reports `audit_error`.
+- **Tampering stops commands.** Each doit server remembers the file it
+  last wrote to, where it left off, and the hash of the last entry it
+  saw. A log that was truncated, rewritten, deleted or swapped for
+  another file is refused until it is restored (or doit is restarted,
+  which accepts the log as it then is).
+- **Rotation.** At `audit.max_size_mb` (default 100), or on
+  `doit_audit_rotate`, the log is renamed to `audit.jsonl.<last seq>`
+  and the new file starts with an entry that chains to the archive.
+  Running servers follow the rotation. doit never deletes archives.
+  Do not rotate with `mv`, `logrotate` or truncation: doit cannot tell
+  that from tampering.
+- **Crashes.** A final line cut off mid-write is removed by the next
+  writer and recorded, bytes included, in an `<audit-torn-tail>` entry.
+
+What the chain cannot do: it is an unkeyed hash chain in a file you own,
+so anyone with write access can rewrite the whole log consistently while
+no doit server is running, and nothing in the log proves which process
+wrote an entry. See the threat model in
+[docs/safety-integration-2026-11-20.md](docs/safety-integration-2026-11-20.md#audit-log-integrity).
 
 ## Configuration
 

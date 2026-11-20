@@ -9,9 +9,6 @@ import (
 	"github.com/marcelocantos/doit/internal/audit"
 )
 
-// defaultL3MaxChars is used when no cap is configured.
-const defaultL3MaxChars = 16384
-
 // truncateField truncates s to maxChars (if maxChars > 0), appending a
 // marker that includes the original byte count. Returns the (possibly
 // truncated) string, the original length, and whether truncation occurred.

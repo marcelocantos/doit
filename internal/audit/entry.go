@@ -18,6 +18,16 @@ type L3Evidence struct {
 	OriginalResponseBytes int     `json:"original_response_bytes,omitempty"`
 }
 
+// TornTail describes bytes after the last complete entry that a writer
+// left when it stopped part-way through an append, and that the next
+// writer removed.
+type TornTail struct {
+	Offset int64  `json:"offset"` // where the incomplete line started
+	Length int64  `json:"length"` // how many bytes were removed
+	SHA256 string `json:"sha256"` // hex SHA-256 of all removed bytes
+	Bytes  []byte `json:"bytes"`  // the removed bytes (base64), the first 64 KiB if longer
+}
+
 // Entry represents a single audit log record.
 type Entry struct {
 	Seq              uint64    `json:"seq"`
@@ -41,8 +51,13 @@ type Entry struct {
 	SafetyArg        string    `json:"safety_arg,omitempty"`           // worker's safety argument
 	ScriptHash       string    `json:"script_hash,omitempty"`          // sha256:... when gated by script-hash approval
 	ScriptPath       string    `json:"script_path,omitempty"`          // resolved script path for script-hash events
+	ScriptArgs       []string  `json:"script_args,omitempty"`          // arguments a gated script ran with, exactly as passed
 	StdoutExcerpt    string    `json:"stdout_excerpt,omitempty"`       // first N bytes of stdout (see AuditConfig.OutputExcerptBytes)
 	StderrExcerpt    string    `json:"stderr_excerpt,omitempty"`       // first N bytes of stderr (see AuditConfig.OutputExcerptBytes)
+
+	// Records the logger writes about the log itself.
+	RotatedFrom string    `json:"rotated_from,omitempty"` // on the first entry of a rotated log: the archive that ends where it begins
+	TornTail    *TornTail `json:"torn_tail,omitempty"`    // bytes of an incomplete final line that a writer removed
 
 	L3Fast *L3Evidence `json:"l3_fast,omitempty"` // chain-of-evidence for fast-tier L3 invocation
 	L3Deep *L3Evidence `json:"l3_deep,omitempty"` // chain-of-evidence for deep-tier L3 invocation (when cascade fires)
@@ -71,11 +86,12 @@ type LogOptions struct {
 	SafetyArg        string
 	ScriptHash       string
 	ScriptPath       string
+	ScriptArgs       []string
 	ExpectedDuration float64 // milliseconds; 0 = unspecified
 	TimedOut         bool
-	ProjectRoot      string  // normalised project root path (for duration keying)
-	StdoutExcerpt    string  // captured stdout excerpt (empty = not captured)
-	StderrExcerpt    string  // captured stderr excerpt (empty = not captured)
+	ProjectRoot      string // normalised project root path (for duration keying)
+	StdoutExcerpt    string // captured stdout excerpt (empty = not captured)
+	StderrExcerpt    string // captured stderr excerpt (empty = not captured)
 
 	L3Fast *L3Evidence
 	L3Deep *L3Evidence

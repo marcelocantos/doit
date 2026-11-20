@@ -4,11 +4,25 @@
 package audit
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestQueryReportsMalformedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(path, []byte("{\"policy_result\":\"allow\"}\n{\"policy_result\":\"deny\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if latest, err := QueryLatest(path, &Filter{PolicyResult: "deny"}); latest != nil || err == nil {
+		t.Errorf("expected no matching entry and a warning, got entry=%v err=%v", latest, err)
+	}
+	if entries, err := Query(path, nil); len(entries) != 1 || err == nil {
+		t.Errorf("expected one valid entry and a warning, got entries=%d err=%v", len(entries), err)
+	}
+}
 
 // seedTestLogFull writes a richer set of entries used by the T38 filter tests.
 func seedTestLogFull(t *testing.T) (string, *Logger) {
@@ -39,10 +53,10 @@ func seedTestLogFull(t *testing.T) (string, *Logger) {
 
 	// Entry 2: L3 deny, cap=rm, exit=1, cwd=/project/alpha
 	write("rm -rf /tmp/x", []string{"rm"}, []string{"dangerous"}, 1, "denied", "/project/alpha", &LogOptions{
-		PolicyLevel:  3,
-		PolicyResult: "deny",
-		PolicyRuleID: "no-rm-rf",
-		ProjectRoot:  "/project/alpha",
+		PolicyLevel:   3,
+		PolicyResult:  "deny",
+		PolicyRuleID:  "no-rm-rf",
+		ProjectRoot:   "/project/alpha",
 		StdoutExcerpt: "",
 		StderrExcerpt: "error: denied",
 		L3Fast:        &L3Evidence{Model: "sonnet", Decision: "deny"},
@@ -50,9 +64,9 @@ func seedTestLogFull(t *testing.T) (string, *Logger) {
 
 	// Entry 3: L2 allow, cap=git, exit=0, cwd=/project/beta
 	write("git status", []string{"git"}, []string{"read"}, 0, "", "/project/beta", &LogOptions{
-		PolicyLevel:  2,
-		PolicyResult: "allow",
-		ProjectRoot:  "/project/beta",
+		PolicyLevel:   2,
+		PolicyResult:  "allow",
+		ProjectRoot:   "/project/beta",
 		StdoutExcerpt: "On branch master",
 	})
 

@@ -1,0 +1,319 @@
+diff --git a/internal/audit/logger.go b/internal/audit/logger.go
+index 4eab635..dd7512c 100644
+--- a/internal/audit/logger.go
++++ b/internal/audit/logger.go
+@@ -127,7 +127,13 @@ func (l *Logger) Log(pipeline string, segments, tiers []string, exitCode int, er
+ 	}
+ 	defer lock.Close()
+ 
+-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
++	// Recreate the file only before this logger has seen one. After that,
++	// a missing path is a deleted log, not an invitation to start again.
++	flags := os.O_RDWR | os.O_APPEND
++	if l.fileInfo == nil {
++		flags |= os.O_CREATE
++	}
++	f, err := os.OpenFile(l.path, flags, 0600)
+ 	if err != nil {
+ 		return 0, fmt.Errorf("open audit log: %w", err)
+ 	}
+@@ -144,12 +150,9 @@ func (l *Logger) Log(pipeline string, segments, tiers []string, exitCode int, er
+ 		return 0, fmt.Errorf("stat audit log: %w", err)
+ 	}
+ 	size := info.Size()
+-	seq, prevHash := l.seq, l.prevHash
+-	if size != l.end || l.fileInfo == nil || !os.SameFile(info, l.fileInfo) {
+-		seq, prevHash, err = readTail(f, size)
+-		if err != nil {
+-			return 0, err
+-		}
++	seq, prevHash, err := l.resume(f, info)
++	if err != nil {
++		return 0, err
+ 	}
+ 
+ 	entry := Entry{
+@@ -216,6 +219,64 @@ func (l *Logger) Log(pipeline string, segments, tiers []string, exitCode int, er
+ 	return entry.Seq, nil
+ }
+ 
++// resume decides the seq and prev_hash the next entry must use.
++//
++// A larger file is another writer, or a synced append whose counters this
++// process has not yet stored, only when it is the same file and still
++// contains the entry this process last counted. A shorter file or a
++// different inode has lost that entry; appending would publish a chain
++// that no longer records it.
++func (l *Logger) resume(f *os.File, info os.FileInfo) (uint64, string, error) {
++	size := info.Size()
++	if l.fileInfo != nil {
++		if !os.SameFile(info, l.fileInfo) {
++			return 0, "", errors.New("audit log was replaced")
++		}
++		if size < l.end {
++			return 0, "", errors.New("audit log was truncated")
++		}
++		if size == l.end {
++			return l.seq, l.prevHash, nil
++		}
++	}
++	seq, prevHash, err := readTail(f, size)
++	if err != nil {
++		return 0, "", err
++	}
++	if l.fileInfo != nil {
++		if err := logExtendsTip(l.path, l.seq, l.prevHash); err != nil {
++			return 0, "", err
++		}
++	}
++	return seq, prevHash, nil
++}
++
++// logExtendsTip reports whether path is a valid chain that still contains
++// the entry (seq, prevHash). seq 0 means this process has not appended;
++// any valid chain is then an extension of the genesis hash.
++func logExtendsTip(path string, seq uint64, prevHash string) error {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return fmt.Errorf("read audit log: %w", err)
++	}
++	if err := verifyData(data); err != nil {
++		return err
++	}
++	if seq == 0 {
++		return nil
++	}
++	for _, line := range splitLines(data) {
++		var entry Entry
++		if err := json.Unmarshal(line, &entry); err != nil {
++			return fmt.Errorf("parse audit log: %w", err)
++		}
++		if entry.Seq == seq && entry.Hash == prevHash {
++			return nil
++		}
++	}
++	return errors.New("audit log no longer contains the last entry this process wrote")
++}
++
+ // appendFile is the part of *os.File that appendEntry uses, so tests can
+ // inject write and sync faults.
+ type appendFile interface {
+diff --git a/internal/audit/verify.go b/internal/audit/verify.go
+index 967d3f2..8a70d78 100644
+--- a/internal/audit/verify.go
++++ b/internal/audit/verify.go
+@@ -17,6 +17,11 @@ func Verify(path string) error {
+ 		return fmt.Errorf("read audit log: %w", err)
+ 	}
+ 
++	return verifyData(data)
++}
++
++// verifyData checks a hash chain already read into memory.
++func verifyData(data []byte) error {
+ 	lines := splitLines(data)
+ 	if len(lines) == 0 {
+ 		return nil // empty log is valid
+diff --git a/internal/audit/tamper_resume_test.go b/internal/audit/tamper_resume_test.go
+new file mode 100644
+index 0000000..7a22ca1
+--- /dev/null
++++ b/internal/audit/tamper_resume_test.go
+@@ -0,0 +1,197 @@
++// Copyright 2026 Marcelo Cantos
++// SPDX-License-Identifier: Apache-2.0
++
++package audit
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// A crash after a synced append and before this process updates its
++// counters leaves the new entry on disk. The next append must continue
++// from that entry, not from the stale counters.
++func TestDiskAheadOfMemoryResumesChain(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	stale, err := NewLogger(path, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	other, err := NewLogger(path, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := other.Log("committed-after-sync", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	// stale still has seq 0. The entry is durable; only its counters are behind.
++	seq, err := stale.Log("after-crash", nil, nil, 0, "", time.Millisecond, "", false, nil)
++	if err != nil || seq != 2 {
++		t.Fatalf("resume got seq=%d err=%v, want 2", seq, err)
++	}
++	if err := Verify(path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Re-reading the tail must not repair a shortened log. Dropping a
++// committed entry and appending again would make Verify pass while
++// the dropped entry is gone.
++func TestTruncatedAuditIsNotAdopted(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	l, err := NewLogger(path, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("one", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("two", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	original, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	firstLine := original[:indexByte(original, '\n')+1]
++	if err := os.WriteFile(path, firstLine, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	seq, hash := l.seq, l.prevHash
++	if _, err := l.Log("three", nil, nil, 0, "", time.Millisecond, "", false, nil); err == nil {
++		t.Fatal("append after truncation was accepted")
++	}
++	if l.seq != seq || l.prevHash != hash {
++		t.Fatalf("truncated log advanced counters to seq=%d", l.seq)
++	}
++	// Same inode, original bytes put back: the chain continues at 3.
++	if err := os.WriteFile(path, original, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	got, err := l.Log("three", nil, nil, 0, "", time.Millisecond, "", false, nil)
++	if err != nil || got != 3 {
++		t.Fatalf("restored log got seq=%d err=%v, want 3", got, err)
++	}
++	if err := Verify(path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// A different file swapped onto the log path is not a cooperating writer.
++func TestReplacedAuditFileIsNotAdopted(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "audit.jsonl")
++	l, err := NewLogger(path, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("one", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("two", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	original, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	saved := path + ".real"
++	if err := os.Rename(path, saved); err != nil {
++		t.Fatal(err)
++	}
++	forged := filepath.Join(dir, "forged.jsonl")
++	forger, err := NewLogger(forged, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := forger.Log("forged", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(forged, path); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("after-swap", nil, nil, 0, "", time.Millisecond, "", false, nil); err == nil {
++		t.Fatal("append to a replaced audit log was accepted")
++	}
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(saved, path); err != nil {
++		t.Fatal(err)
++	}
++	// original is unused except to keep the compiler honest if the rename fails mid-way
++	if len(original) == 0 {
++		t.Fatal("empty original")
++	}
++	got, err := l.Log("three", nil, nil, 0, "", time.Millisecond, "", false, nil)
++	if err != nil || got != 3 {
++		t.Fatalf("restored log got seq=%d err=%v, want 3", got, err)
++	}
++	if err := Verify(path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Growing the file with a different chain must not hide the fact that
++// this process's last entry is no longer in it.
++func TestRewrittenAuditIsNotAdopted(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	l, err := NewLogger(path, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("one", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("two", nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++		t.Fatal(err)
++	}
++	original, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	forged := filepath.Join(t.TempDir(), "forged.jsonl")
++	forger, err := NewLogger(forged, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, line := range []string{"a", "b", "c", "d"} {
++		if _, err := forger.Log(line, nil, nil, 0, "", time.Millisecond, "", false, nil); err != nil {
++			t.Fatal(err)
++		}
++	}
++	body, err := os.ReadFile(forged)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(body) <= len(original) {
++		t.Fatalf("forged log is not longer (%d <= %d)", len(body), len(original))
++	}
++	if err := os.WriteFile(path, body, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := l.Log("after-rewrite", nil, nil, 0, "", time.Millisecond, "", false, nil); err == nil {
++		t.Fatal("append after a rewritten chain was accepted")
++	}
++	if err := os.WriteFile(path, original, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	got, err := l.Log("three", nil, nil, 0, "", time.Millisecond, "", false, nil)
++	if err != nil || got != 3 {
++		t.Fatalf("restored log got seq=%d err=%v, want 3", got, err)
++	}
++	if err := Verify(path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func indexByte(b []byte, c byte) int {
++	for i, x := range b {
++		if x == c {
++			return i
++		}
++	}
++	return -1
++}

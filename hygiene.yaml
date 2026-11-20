@@ -15,7 +15,7 @@ schema_version: 1
 repo: doit
 aspires: 3
 floors:            # per-dimension held-tier ratchet; below floor => DRIFT
-  correctness: 1   # go test in CI (ubuntu only); no OS matrix, race, or fuzz
+  correctness: 1   # go test -race in CI (ubuntu only); no OS matrix or fuzz
   security: 2      # go.sum pin + GitHub secret scanning; no govulncheck/SAST
   quality: 1       # go vet in CI; gofmt/golangci not gated
   deps: 2          # go.sum committed; no Dependabot
@@ -37,7 +37,7 @@ items:
   # ============================== CORRECTNESS =============================
   - id: correctness.tests
     dim: correctness
-    desc: "go test ./... runs on every push/PR (ci.yml `build` job)"
+    desc: "go test -race ./... runs on every push/PR (ci.yml `build` job)"
     state: enforced
     cadence: continuous
     enforce: blocking
@@ -68,14 +68,13 @@ items:
   - id: correctness.race
     dim: correctness
     desc: go test -race runs in CI
-    state: planned
+    state: enforced
     cadence: continuous
-    enforce: warning
+    enforce: blocking
     tier: 3
     reason: >-
-      CI runs go test without -race. Concurrent policy-store and audit-log
-      gaps (T43-T44) have no race net.
-    evidence: {absent: {ci_step: {workflow: ci.yml, name: Race}}}
+      ci.yml build job runs go test -race ./... on every push and pull request.
+    evidence: {ci_step: {workflow: ci.yml, name: Test}}
 
   - id: correctness.fuzz
     dim: correctness

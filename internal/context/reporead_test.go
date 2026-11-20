@@ -6,6 +6,7 @@ package context_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	doitctx "github.com/marcelocantos/doit/internal/context"
@@ -31,6 +32,17 @@ func TestReadRepoFile_NotInAllowlist(t *testing.T) {
 	_, err := doitctx.ReadRepoFile(dir, "main.go")
 	if err == nil {
 		t.Fatal("expected error for file not in allowlist")
+	}
+}
+
+func TestReadRepoFile_RejectsResolvedPathOutsideRoot(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	// The destination is a directory, so no file data can be read.
+	if err := os.Symlink(other, filepath.Join(root, "go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doitctx.ReadRepoFile(root, "go.mod"); err == nil || !strings.Contains(err.Error(), "escapes project root") {
+		t.Fatalf("expected containment error before file I/O, got %v", err)
 	}
 }
 
