@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +15,14 @@ import (
 	"github.com/marcelocantos/doit/internal/testhome"
 )
 
-func TestMain(m *testing.M) { testhome.Main(m) }
+func TestMain(m *testing.M) {
+	// The shell-words property test runs this binary as a recorder under
+	// command names such as rm: it logs its arguments and exits.
+	if log := os.Getenv(recorderEnv); log != "" {
+		runRecorder(log)
+	}
+	testhome.Main(m)
+}
 
 // Every fallback path an engine can use must land in the test sandbox,
 // never in the developer's live stores.

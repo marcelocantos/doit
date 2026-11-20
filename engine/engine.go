@@ -102,9 +102,15 @@ type EvalResult struct {
 // ScriptApprovalRequest describes an unapproved script invocation
 // surfaced to the caller for a user decision.
 type ScriptApprovalRequest struct {
-	Interpreter    string // "bash" | "sh" | "zsh" | "direct"
-	Path           string // absolute resolved script path
-	ContentHash    string // "sha256:<hex>"
+	Interpreter string // "bash" | "sh" | "zsh" | "direct"
+	// InterpreterPath is the real path of the program that will run the
+	// script: a file only root can change.
+	InterpreterPath string
+	Path            string // absolute resolved script path
+	// ContentHash is the approval key, "sha256:<hex>" over the
+	// interpreter's real path and the script bytes (script.ApprovalKey):
+	// approving it approves these bytes for this interpreter only.
+	ContentHash    string
 	ContentPreview string // truncated preview for display
 	SizeBytes      int64  // script size on disk
 	// Args are the arguments this invocation passes to the script, after
@@ -466,11 +472,13 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 	}
 
 	// Read the file once. These bytes are previewed, hashed, approved
-	// and run; the path is not read again.
-	body, hash, err := script.Read(inv.ResolvedPath)
+	// and run; the path is not read again. The approval is for these
+	// bytes run by this interpreter (its resolved, root-owned path).
+	body, _, err := script.Read(inv.ResolvedPath)
 	if err != nil {
 		return scriptGateOutcome{Applicable: true, Invocation: inv, Err: err}
 	}
+	hash := script.ApprovalKey(inv.InterpreterPath, body)
 	argv, err := inv.Command(body)
 	if err != nil {
 		return scriptGateOutcome{Applicable: true, Invocation: inv, Hash: hash, Err: err}
@@ -495,12 +503,13 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 		Invocation: inv,
 		Hash:       hash,
 		Approval: &ScriptApprovalRequest{
-			Interpreter:    inv.Interpreter,
-			Path:           inv.ResolvedPath,
-			ContentHash:    hash,
-			ContentPreview: script.PreviewBytes(body),
-			SizeBytes:      int64(len(body)),
-			Args:           inv.Args,
+			Interpreter:     inv.Interpreter,
+			InterpreterPath: inv.InterpreterPath,
+			Path:            inv.ResolvedPath,
+			ContentHash:     hash,
+			ContentPreview:  script.PreviewBytes(body),
+			SizeBytes:       int64(len(body)),
+			Args:            inv.Args,
 		},
 	}
 }
@@ -701,8 +710,11 @@ func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGat
 	if e.beforeScriptRun != nil {
 		e.beforeScriptRun()
 	}
-	// The interpreter receives the approved bytes, not the path.
-	cmd := exec.CommandContext(ctx, sg.Argv[0], sg.Argv[1:]...)
+	// The interpreter receives the approved bytes, not the path. It runs
+	// from the root-owned path resolved when the script was detected,
+	// never from a fresh PATH lookup; argv[0] is the name as written.
+	cmd := exec.CommandContext(ctx, sg.Invocation.InterpreterPath, sg.Argv[1:]...)
+	cmd.Args[0] = sg.Argv[0]
 	configureProcessGroup(cmd)
 	cmd.Stdout = outW
 	cmd.Stderr = errW
@@ -1137,37 +1149,48 @@ func (e *Engine) LogElicitationEntry(opts *audit.LogOptions) (uint64, error) {
 	return e.logAudit(pipeline, nil, nil, 0, "", 0, "", false, opts)
 }
 
-// RecordDecision adds a learned policy entry (L2) for a specific command
-// pattern and reloads the L2 engine. The cap/subcmd match criteria are
-// derived by tokenising the command string.
+// ErrNotRememberable is returned by RecordDecision for an allow it
+// cannot store exactly. A learned allow covers exactly the approved
+// command, and the learned-policy file can name exactly only a single
+// plain command of one or two literal words.
+var ErrNotRememberable = errors.New("allow always can only be remembered for a single command of one or two plain words (no operators, redirections, quoting that changes them, variables or globs); this command was allowed once")
+
+// RecordDecision adds a learned policy entry (L2) for a command and
+// reloads the L2 engine. An allow covers exactly that command; if it
+// cannot be stored exactly, nothing is recorded and the error wraps
+// ErrNotRememberable. A deny covers every command whose words could
+// begin with the command's first two words.
 func (e *Engine) RecordDecision(command, decision string) error {
 	if e.storePath == "" {
 		return fmt.Errorf("no policy store configured")
 	}
 
-	cap := ""
-	subcmd := ""
-	parts := strings.Fields(command)
-	if len(parts) > 0 {
-		cap = parts[0]
+	var match policy.MatchCriteria
+	if decision == "allow" {
+		m, ok := policy.ExactCriteria(command)
+		if !ok {
+			return fmt.Errorf("%q: %w", command, ErrNotRememberable)
+		}
+		match = m
+	} else {
+		m, ok := policy.PatternCriteria(command)
+		if !ok {
+			return fmt.Errorf("%q: cannot remember a %s for a command whose name is not known before it runs", command, decision)
+		}
+		match = m
 	}
-	if len(parts) > 1 {
-		subcmd = parts[1]
-	}
+	cap := match.Cap
 
 	now := time.Now().UTC()
 	entry := policy.PolicyEntry{
 		ID:          fmt.Sprintf("user-%s-%s", cap, rand.Text()),
 		Description: fmt.Sprintf("User %s for %s", decision, command),
-		Match: policy.MatchCriteria{
-			Cap:    cap,
-			Subcmd: subcmd,
-		},
-		Decision:   decision,
-		Reasoning:  "User decision via MCP elicitation",
-		Confidence: "high",
-		Provenance: "human",
-		Approved:   true,
+		Match:       match,
+		Decision:    decision,
+		Reasoning:   "User decision via MCP elicitation",
+		Confidence:  "high",
+		Provenance:  "human",
+		Approved:    true,
 		Review: policy.ReviewSchedule{
 			Created:    now,
 			NextReview: now.Add(7 * 24 * time.Hour),

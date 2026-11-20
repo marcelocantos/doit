@@ -73,7 +73,7 @@ Snapshot as of v0.9.0.
 | `Result` struct | ExitCode, Stdout, Stderr, PolicyLevel, PolicyDecision, PolicyReason, PolicyRuleID, EscalateToken, AuditSeq | Stable |
 | `Result.AuditError` | string; set when the request's audit record could not be written | Needs review |
 | `EvalResult` struct | Decision, Level, Reason, RuleID, Bypassable, ScriptApproval | Stable |
-| `ScriptApprovalRequest` struct | Interpreter, Path, ContentHash, ContentPreview, SizeBytes, Args | Needs review |
+| `ScriptApprovalRequest` struct | Interpreter, InterpreterPath, Path, ContentHash (the approval key), ContentPreview, SizeBytes, Args | Needs review |
 | `Engine.ApproveScript(hash, pathHint, justification)` | `(*script.Approval, error)` | Needs review |
 | `Engine.RevokeScriptApproval(hash)` | `error` | Needs review |
 | `Engine.ListScriptApprovals()` | `([]script.Approval, error)` | Needs review |
@@ -339,13 +339,13 @@ built-in capability is currently marked sensitive.
 
 | Surface | Notes | Stability |
 |---|---|---|
-| Detection scope | `bash\|sh\|zsh <path>`, `./path` with shell shebang; pipelines and compound commands fall through | Needs review |
-| Hash | SHA-256 over full file contents, prefixed `sha256:` | Stable |
+| Detection scope | `bash\|sh\|zsh <path>` (bare name resolved to the first root-owned candidate on `PATH`, or an absolute root-owned path), `./path` with a shell shebang naming a root-owned interpreter or `/usr/bin/env <shell>`; any other program named bash/sh/zsh (`./bash`) and pipelines and compound commands fall through to policy | Needs review |
+| Hash | Approval key: SHA-256 over a domain tag, the interpreter's real path and the full file contents, prefixed `sha256:` (approvals keyed by contents alone, before 🎯T60, no longer match) | Needs review |
 | Storage | `~/.config/doit/script-approvals.yaml` (per-user) | Needs review |
 | Trust model | Blanket content-trust; bypasses L1/L2/L3 for the outer invocation; inner commands run unmediated | Needs review |
 | Execution | The file is read once; the interpreter runs those bytes as `-c <bytes> <path> <args>` with `$0` = path as written. Scripts mentioning `BASH_SOURCE`, over 128 KiB, with NUL bytes, or starting with `-` or `+` are refused, as are interpreter options `-c`/`-s`/`-i`/`-o`/`-O` and long options | Needs review |
 | Arguments | Passed without a shell, after POSIX quote removal. A word the shell would expand (leading `~`, `*` `?` `[`, `{`, leading `#`, `$` or backquote inside double quotes) is refused before approval | Needs review |
-| Not covered by approval | Sourced files and programs the script runs, the interpreter found on `PATH`, its start-up files (`.zshenv`, `BASH_ENV`), arguments and environment | Needs review |
+| Not covered by approval | Sourced files and programs the script runs, root replacing the interpreter, its start-up files (`.zshenv`, `BASH_ENV`), arguments and environment | Needs review |
 | Audit rule IDs | `script-hash-approved`, `script-hash-matched`, `script-hash-pending`, `script-hash-revoked`, `script-hash-error` | Needs review |
 
 ### Learned duration statistics

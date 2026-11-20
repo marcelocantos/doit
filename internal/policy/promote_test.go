@@ -341,3 +341,18 @@ func TestCandidateToEntryHighConfidence(t *testing.T) {
 		t.Errorf("Confidence: want %q, got %q", "medium", e2.Confidence)
 	}
 }
+
+// Defect hunt 2026-11-20 finding 2: promotion proposes an allow only for
+// exactly the command L3 kept allowing, never for every command that
+// starts with the same two words.
+func TestAnalyseAllowsOnlyExactCommands(t *testing.T) {
+	var entries []audit.Entry
+	for _, p := range []string{"go test ./...", "go test ./...", "go test -run X", "go test && rm x", "go test | cat"} {
+		entries = append(entries, audit.Entry{PolicyLevel: 3, PolicyResult: "allow", Pipeline: p, Segments: []string{"go"}})
+	}
+	for _, c := range AnalyseL3Decisions(entries, PromoteOptions{MinCount: 2}) {
+		if c.Decision == "allow" {
+			t.Errorf("allow candidate %+v from commands that were not exactly %s %s", c.Match, c.Match.Cap, c.Match.Subcmd)
+		}
+	}
+}

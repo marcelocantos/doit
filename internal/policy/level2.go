@@ -6,7 +6,10 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/marcelocantos/doit/internal/shell"
 )
 
 // Level2 evaluates commands against the learned policy store.
@@ -29,14 +32,14 @@ func (l *Level2) EntryCount() int {
 // When req.Retry is true, Level 2 is bypassed entirely (returns Escalate).
 // Learned policies are not hardcoded safety rules.
 //
-// The engine treats req.Command as an opaque string. L2 matches by parsing
-// the first one or two tokens of the raw command string against the stored
-// cap/subcmd criteria in each PolicyEntry. The shell handles all composition;
-// L2 only reasons about what the first token looks like.
-//
-// Because the command may contain shell operators (&&, |, ;, subshells), L2
-// does not auto-allow commands whose first token looks read-only — any command
-// that is not matched by a specific approved entry escalates to L3.
+// A learned allow covers exactly the command that was approved, never a
+// longer command that contains it: it matches only when the request is
+// a single simple command (no operators, redirections, substitutions,
+// expansions or assignments) whose words, after quote removal, are
+// exactly the entry's cap and subcommand. A learned deny (or escalate)
+// covers every command the request may run, including commands after
+// &&, in pipelines, inside substitutions, behind wrappers such as sudo,
+// and any whose words are not known until the shell runs.
 func (l *Level2) Evaluate(req *Request) *Result {
 	if req.Retry {
 		return &Result{
@@ -54,45 +57,28 @@ func (l *Level2) Evaluate(req *Request) *Result {
 		}
 	}
 
-	// Parse the first two tokens of the raw command string to build a
-	// lightweight segment for matching against stored criteria. This is
-	// intentionally shallow — we only look at the leading cap+args, not
-	// the full command, because the full command may contain shell
-	// composition that L2 is not equipped to reason about.
-	seg := parseFirstSegment(req.Command)
-
-	return l.matchSegment(&seg)
-}
-
-// parseFirstSegment builds a Segment from the leading tokens of the raw
-// command string. It does not interpret shell operators; callers rely on
-// the segment for stored-criteria matching only.
-func parseFirstSegment(command string) Segment {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
-		return Segment{}
-	}
-	return Segment{
-		CapName: parts[0],
-		Args:    parts[1:],
-	}
-}
-
-// matchSegment finds the first matching approved entry for a segment.
-// Returns Allow/Deny/Escalate per the matched entry, or Escalate if nothing
-// matches. Unlike the pre-🎯T17 code, there is no implicit TierRead allow —
-// all commands that lack a specific learned-policy match escalate to L3 so
-// that shell composition is evaluated by the LLM gatekeeper.
-func (l *Level2) matchSegment(seg *Segment) *Result {
+	exact := exactArgs(req)
+	invs := req.invocations()
 	for _, entry := range l.entries {
 		if !entry.Approved {
 			continue
 		}
-		if matchesCriteria(seg, &entry.Match) {
-			dec, err := ParseDecision(entry.Decision)
-			if err != nil {
-				continue // skip entries with invalid decisions
+		dec, err := ParseDecision(entry.Decision)
+		if err != nil {
+			continue // skip entries with invalid decisions
+		}
+		var matched bool
+		if dec == Allow {
+			matched = exact != nil && exactlyMatches(exact, &entry.Match)
+		} else {
+			for _, inv := range invs {
+				if couldMatchCriteria(inv, &entry.Match) {
+					matched = true
+					break
+				}
 			}
+		}
+		if matched {
 			return &Result{
 				Decision: dec,
 				Level:    2,
@@ -102,65 +88,120 @@ func (l *Level2) matchSegment(seg *Segment) *Result {
 		}
 	}
 
+	name := ""
+	if exact != nil {
+		name = exact[0]
+	}
 	return &Result{
 		Decision: Escalate,
 		Level:    2,
-		Reason:   fmt.Sprintf("no learned policy for %s", seg.CapName),
+		Reason:   strings.TrimSpace(fmt.Sprintf("no learned policy for %s", name)),
 	}
 }
 
-// matchesCriteria checks whether a segment satisfies all constraints in the
-// match criteria. All specified fields must hold.
-func matchesCriteria(seg *Segment, m *MatchCriteria) bool {
-	// Cap must match exactly.
-	if seg.CapName != m.Cap {
+// exactArgs returns the argv of req when it is one plain simple command
+// with only literal words, no assignments and no redirections; nil
+// otherwise.
+func exactArgs(req *Request) []string {
+	s, err := req.view()
+	if err != nil {
+		return nil
+	}
+	c := s.Single()
+	if c == nil || len(c.Words) == 0 || len(c.Assigns) > 0 || len(c.Redirects) > 0 || !c.Literal() {
+		return nil
+	}
+	return c.Args()
+}
+
+// ExactCriteria returns the match criteria that cover exactly command,
+// or ok false when command cannot be stored exactly: it must be a single
+// plain simple command of one or two literal words.
+func ExactCriteria(command string) (MatchCriteria, bool) {
+	args := exactArgs(&Request{Command: command})
+	switch len(args) {
+	case 1:
+		return MatchCriteria{Cap: args[0]}, true
+	case 2:
+		return MatchCriteria{Cap: args[0], Subcmd: args[1]}, true
+	}
+	return MatchCriteria{}, false
+}
+
+// PatternCriteria returns criteria naming the first command of command
+// by its first word and, if literal, its second, for a learned deny. ok
+// is false when the first word is not known before the shell runs.
+func PatternCriteria(command string) (MatchCriteria, bool) {
+	s, err := shell.Parse(command)
+	if err != nil {
+		return MatchCriteria{}, false
+	}
+	for _, c := range s.Commands {
+		if len(c.Words) == 0 {
+			continue
+		}
+		if !c.Words[0].Literal {
+			return MatchCriteria{}, false
+		}
+		m := MatchCriteria{Cap: c.Words[0].Value}
+		if len(c.Words) > 1 && c.Words[1].Literal {
+			m.Subcmd = c.Words[1].Value
+		}
+		return m, true
+	}
+	return MatchCriteria{}, false
+}
+
+// exactlyMatches reports whether args is exactly the command m names: its
+// cap, then its subcommand if it has one. Criteria with flag or argument
+// constraints describe a family of commands, not one, and never allow.
+func exactlyMatches(args []string, m *MatchCriteria) bool {
+	if len(m.HasFlags) > 0 || len(m.NoFlags) > 0 || len(m.ArgsGlob) > 0 || m.Cap == "" {
 		return false
 	}
-
-	// Subcmd: args[0] must equal this if specified.
+	want := []string{m.Cap}
 	if m.Subcmd != "" {
-		if len(seg.Args) == 0 || seg.Args[0] != m.Subcmd {
+		want = append(want, m.Subcmd)
+	}
+	return slices.Equal(args, want)
+}
+
+// couldMatchCriteria reports whether inv could satisfy m once the shell
+// has expanded its words. Unknown words are taken as possibly matching.
+func couldMatchCriteria(inv invocation, m *MatchCriteria) bool {
+	return couldMatchCommand(inv, m.Cap, m.Subcmd, func(args []shell.Word) bool {
+		if len(m.HasFlags) > 0 && !couldHaveFlag(args, m.HasFlags) {
 			return false
 		}
-	}
-
-	// HasFlags: at least one must be present.
-	if len(m.HasFlags) > 0 {
-		args := seg.Args
-		if m.Subcmd != "" && len(args) > 0 {
-			args = args[1:]
-		}
-		if !HasAnyFlag(args, m.HasFlags...) {
+		// NoFlags: a flag that is certainly present rules the entry out.
+		if len(m.NoFlags) > 0 && HasAnyFlag(literalValues(args), m.NoFlags...) {
 			return false
 		}
-	}
-
-	// NoFlags: none may be present.
-	if len(m.NoFlags) > 0 {
-		args := seg.Args
-		if m.Subcmd != "" && len(args) > 0 {
-			args = args[1:]
-		}
-		if HasAnyFlag(args, m.NoFlags...) {
-			return false
-		}
-	}
-
-	// ArgsGlob: every non-flag positional arg (after subcmd) must match
-	// at least one glob pattern.
-	if len(m.ArgsGlob) > 0 {
-		positional := extractPositionalArgs(seg.Args, m.Subcmd)
-		if len(positional) == 0 {
-			return false // no positional args to match against
-		}
-		for _, arg := range positional {
-			if !matchAnyGlob(arg, m.ArgsGlob) {
+		if len(m.ArgsGlob) > 0 {
+			if anySplit(args) {
+				return true
+			}
+			var known []string
+			unknown := false
+			for _, w := range args {
+				if w.Literal {
+					known = append(known, w.Value)
+				} else {
+					unknown = true
+				}
+			}
+			positional := extractPositionalArgs(known, "")
+			if len(positional) == 0 && !unknown {
 				return false
 			}
+			for _, arg := range positional {
+				if !matchAnyGlob(arg, m.ArgsGlob) {
+					return false
+				}
+			}
 		}
-	}
-
-	return true
+		return true
+	})
 }
 
 // extractPositionalArgs returns non-flag arguments after the subcmd.
@@ -192,12 +233,4 @@ func matchAnyGlob(s string, patterns []string) bool {
 		}
 	}
 	return false
-}
-
-// Segment is used internally by L2 for matching against stored criteria.
-// It is not part of the public policy.Request — the engine treats the
-// full command as opaque and never exposes a parsed segment externally.
-type Segment struct {
-	CapName string
-	Args    []string
 }

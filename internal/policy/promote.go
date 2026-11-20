@@ -38,7 +38,8 @@ type groupKey struct {
 // entryInfo holds parsed metadata about an audit entry for grouping analysis.
 type entryInfo struct {
 	key    groupKey
-	flags  []string // extracted flags from the command
+	exact  *groupKey // non-nil when the command is exactly cap [subcmd]
+	flags  []string  // extracted flags from the command
 	result string
 }
 
@@ -69,9 +70,39 @@ func AnalyseL3Decisions(entries []audit.Entry, opts PromoteOptions) []Candidate 
 		parsed = append(parsed, info)
 	}
 
-	// Pass 1: Group by cap+subcmd, find uniform groups.
-	groups := groupByKey(parsed)
 	var candidates []Candidate
+
+	// Pass 0: allows. A learned allow covers exactly the command that was
+	// decided, never a longer command that starts the same way, so only
+	// decisions about exactly one command of one or two plain words count.
+	exactGroups := make(map[groupKey][]entryInfo)
+	for _, info := range parsed {
+		if info.exact != nil {
+			exactGroups[*info.exact] = append(exactGroups[*info.exact], info)
+		}
+	}
+	for key, infos := range exactGroups {
+		total := len(infos)
+		allows := countResults(infos)["allow"]
+		if total < opts.MinCount || float64(allows)/float64(total) < opts.MinUniformity {
+			continue
+		}
+		label := key.cap
+		if key.subcmd != "" {
+			label = key.cap + " " + key.subcmd
+		}
+		candidates = append(candidates, Candidate{
+			Match:      MatchCriteria{Cap: key.cap, Subcmd: key.subcmd},
+			Decision:   "allow",
+			Reasoning:  fmt.Sprintf("auto-promoted: %d/%d allow decisions for exactly %s", allows, total, label),
+			Count:      total,
+			Uniformity: float64(allows) / float64(total),
+			Source:     "uniform",
+		})
+	}
+
+	// Pass 1: Group by cap+subcmd, find uniform groups (denials).
+	groups := groupByKey(parsed)
 	var mixedGroups []groupKey // groups that don't meet uniformity threshold
 
 	for key, infos := range groups {
@@ -84,6 +115,11 @@ func AnalyseL3Decisions(entries []audit.Entry, opts PromoteOptions) []Candidate 
 		majorityResult, majorityCount := majorityDecision(resultCounts)
 		uniformity := float64(majorityCount) / float64(total)
 
+		if uniformity >= opts.MinUniformity && majorityResult == "allow" {
+			// A learned allow covers exactly one command, so its evidence
+			// is the L3 decisions about exactly that command (pass 0).
+			continue
+		}
 		if uniformity >= opts.MinUniformity {
 			capSubcmdLabel := key.cap
 			if key.subcmd != "" {
@@ -150,7 +186,12 @@ func parseEntryInfo(e audit.Entry) entryInfo {
 		}
 	}
 
+	var exact *groupKey
+	if m, ok := ExactCriteria(e.Pipeline); ok {
+		exact = &groupKey{cap: m.Cap, subcmd: m.Subcmd}
+	}
 	return entryInfo{
+		exact:  exact,
 		key:    groupKey{cap: capName, subcmd: subcmd},
 		flags:  flags,
 		result: e.PolicyResult,
@@ -250,7 +291,9 @@ func analyseConditionalBranching(key groupKey, infos []entryInfo, opts PromoteOp
 			}
 
 			// Flag appears in >=80% of one group and <=20% of the other.
-			if sideRate >= 0.80 && otherRate <= 0.20 {
+			// A flag-conditional entry names a family of commands, which
+			// a learned allow never covers.
+			if sideRate >= 0.80 && otherRate <= 0.20 && decisions[side] != "allow" {
 				total := flagFreq[side][flag]
 				if total < opts.MinCount {
 					continue

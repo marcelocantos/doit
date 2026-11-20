@@ -264,3 +264,28 @@ func TestValidateApprovalThenExecute(t *testing.T) {
 		t.Fatalf("execution after approval check: %+v", res)
 	}
 }
+
+// Defect hunt 2026-11-20 finding 1: a human approval token never allows a
+// spelling the shell turns into a permanently blocked removal. Before the
+// fix these evaluated to allow / approval-token. Evaluate only: none of
+// these commands is ever executed by the test.
+func TestApprovalDoesNotOverridePermanentDenyInAnySpelling(t *testing.T) {
+	eng := newTestEngine(t)
+	dir := t.TempDir()
+	ctx := context.Background()
+	for _, cmd := range []string{
+		`rm -rf '/'`, `rm -rf /"usr"`, `rm -rf /[u]sr`, `rm -rf "$HOME"`,
+		`command rm -rf /`, `env rm -rf /`, `sudo rm -rf /`, `echo ok && rm -rf /`,
+	} {
+		req := Request{Command: cmd, Cwd: dir}
+		token, err := eng.IssueHumanApproval(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Approved = token
+		ev := eng.Evaluate(ctx, req)
+		if ev.Decision != "deny" || ev.Bypassable {
+			t.Errorf("%q: %s by %s (%s)", cmd, ev.Decision, ev.RuleID, ev.Reason)
+		}
+	}
+}

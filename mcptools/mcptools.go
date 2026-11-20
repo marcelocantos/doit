@@ -322,8 +322,11 @@ func handleExecute(srv *server.MCPServer, eng *engine.Engine) server.ToolHandler
 						return mcp.NewToolResultError(fmt.Sprintf("Failed to record approval: %v", err)), nil
 					}
 					result := eng.Execute(ctx, r)
+					var notRemembered string
 					if decision == "allow_always" {
-						if err := eng.RecordDecision(command, "allow"); err != nil {
+						if err := eng.RecordDecision(command, "allow"); errors.Is(err, engine.ErrNotRememberable) {
+							notRemembered = "doit: not remembered: " + engine.ErrNotRememberable.Error()
+						} else if err != nil {
 							return mcp.NewToolResultError(fmt.Sprintf("Command exited with code %d. Failed to save approval: %v", result.ExitCode, err)), nil
 						}
 					}
@@ -337,7 +340,11 @@ func handleExecute(srv *server.MCPServer, eng *engine.Engine) server.ToolHandler
 					if decision == "allow_always" {
 						elicitRulePromotion(ctx, srv, eng, command, "allow", result.AuditSeq)
 					}
-					return withAuditError(buildResult(result), auditErr), nil
+					res := buildResult(result)
+					if notRemembered != "" {
+						res.Content = append(res.Content, mcp.NewTextContent(notRemembered))
+					}
+					return withAuditError(res, auditErr), nil
 				case "deny":
 					_, auditErr := eng.LogElicitationEntry(&audit.LogOptions{
 						PolicyResult:         "deny_once",
@@ -384,13 +391,14 @@ func elicitScriptApproval(ctx context.Context, srv *server.MCPServer, info *engi
 	}
 	message := fmt.Sprintf(
 		"Shell script requires content-hash approval (first encounter).\n\n"+
-			"Path: %s\nInterpreter: %s\nArguments: %s\nSize: %d bytes\nHash: %s\n\n"+
+			"Path: %s\nInterpreter: %s (%s)\nArguments: %s\nSize: %d bytes\nHash: %s\n\n"+
 			"--- Content preview ---\n%s-----------------------\n\n"+
-			"Approval is recorded by content hash: future invocations of the same "+
-			"contents run without prompting, with any arguments; modifications force "+
-			"re-approval. Files the script sources or runs, the interpreter found on "+
-			"PATH, and the interpreter's start-up files are not covered by this approval.",
-		info.Path, info.Interpreter, args, info.SizeBytes, info.ContentHash, info.ContentPreview,
+			"Approval is recorded for these contents run by this interpreter: future "+
+			"invocations of the same contents with the same interpreter run without "+
+			"prompting, with any arguments; modifications, or another interpreter, force "+
+			"re-approval. Files the script sources or runs, and the interpreter's "+
+			"start-up files, are not covered by this approval.",
+		info.Path, info.Interpreter, info.InterpreterPath, args, info.SizeBytes, info.ContentHash, info.ContentPreview,
 	)
 
 	result, err := srv.RequestElicitation(ctx, mcp.ElicitationRequest{

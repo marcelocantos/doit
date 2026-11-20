@@ -22,7 +22,9 @@ func TestCommandRunsBodyWithPathAsDollarZero(t *testing.T) {
 	}{
 		{"bash -x run.sh a", []string{"bash", "-x", "-c", body, "run.sh", "a"}},
 		{"/bin/sh ./run.sh", []string{"/bin/sh", "-c", body, "./run.sh"}},
-		{"./run.sh 'a b'", []string{"/usr/bin/env", "bash", "-c", body, "./run.sh", "a b"}},
+		// #!/usr/bin/env bash runs bash, resolved by doit to a root-owned
+		// program, not by env in the child's environment.
+		{"./run.sh 'a b'", []string{"bash", "-c", body, "./run.sh", "a b"}},
 	} {
 		inv, err := Detect(tc.command, dir)
 		if err != nil || inv == nil {

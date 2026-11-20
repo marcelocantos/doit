@@ -5,26 +5,39 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/marcelocantos/doit/internal/script"
 )
 
-// approveScriptBytes records an approval for body's hash, as the human
-// approval step would.
+// approveScriptBytes records an approval for body run by any of the
+// system shells (sh, bash, zsh, as resolved here), as the human approval
+// step would. Returns the key for sh.
 func approveScriptBytes(t *testing.T, eng *Engine, body []byte, pathHint string) string {
 	t.Helper()
-	sum := sha256.Sum256(body)
-	hash := "sha256:" + hex.EncodeToString(sum[:])
-	if _, err := eng.scriptStore.Approve(hash, pathHint, "fixture"); err != nil {
-		t.Fatal(err)
+	var first string
+	for _, name := range []string{"sh", "bash", "zsh"} {
+		interp, err := script.ResolveInterpreter(name)
+		if err != nil {
+			continue
+		}
+		key := script.ApprovalKey(interp, body)
+		if _, err := eng.scriptStore.Approve(key, pathHint, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+		if first == "" {
+			first = key
+		}
 	}
-	return hash
+	if first == "" {
+		t.Skip("no root-owned shell")
+	}
+	return first
 }
 
 // 🎯T48.8: an approved script still finds its siblings through $0, from

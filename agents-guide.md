@@ -176,9 +176,19 @@ When the policy engine blocks a bypassable rule or escalates a decision,
 doit presents an interactive dialog to the user with four options:
 
 - **Allow once** — execute this command, no policy change
-- **Allow always** — execute and record the decision for future matching
+- **Allow always** — execute and record the decision for future matching.
+  A learned allow covers exactly the approved command, never a longer
+  command that contains it: it matches only that command on its own (no
+  `&&`, `|`, `;`, redirections, substitutions, variables or globs),
+  with the same words after quote removal. The learned-policy file can
+  name a command exactly only when it is one or two plain words
+  (`make`, `git status`); for a longer command the decision applies
+  once and the result says it was not remembered.
 - **Deny** — don't execute
-- **Deny always** — don't execute and record the decision
+- **Deny always** — don't execute and record the decision. A learned
+  deny covers every command that starts with the same one or two words,
+  wherever it appears in a command line (after `&&`, in a pipeline,
+  inside `$( )`, behind `sudo` or `env`).
 
 After "Allow always" or "Deny always", a follow-up dialog may propose
 creating a permanent Starlark rule at varying generality levels.
@@ -216,6 +226,19 @@ The gate does **not** fire for:
 - Pipelines (`bash foo.sh | cat`), compound commands (`… && …`, `… ; …`),
   redirects (`> out`), subshells, command substitution, or any form
   that contains shell metacharacters. These fall through to normal L1/L2/L3.
+Accepted interpreters: `bash`, `sh` or `zsh` written without a path
+resolve to the first one on doit's `PATH` that only root can change
+(`/bin/bash`, not a user-owned Homebrew `bash` or one in `~/.local/bin`),
+and doit runs that file directly, never a fresh `PATH` lookup. An
+absolute path is accepted when only root can change it. A shebang's
+interpreter must be such a path, or `/usr/bin/env` with a bare name,
+resolved the same way. Any other program named `bash`, `sh` or `zsh`
+(`./bash`, `/tmp/bash`) is an ordinary program: the command goes to
+policy like any other. A bare name with no root-owned candidate on
+`PATH`, or a script whose shebang names a user-owned interpreter, is
+refused. The approval prompt shows the resolved interpreter path, and
+approving `sh run.sh` does not approve `bash run.sh`.
+
 - Inline interpreter invocations like `bash -c "…"` are refused, as are
   other interpreter options that take an argument or change where
   commands come from (`-s`, `-i`, `-o`, `-O`, long options). doit
@@ -267,10 +290,11 @@ script's own bytes; everything else the run depends on is outside it:
 - **Files the script sources or runs** (`. ./lib.sh`, `source`, other
   scripts and programs it calls), and anything it reads at run time,
   including its own path (`exec "$0"`, `cat "$0"`).
-- **The interpreter.** `bash`, `sh` or `zsh` written without a path is
-  whichever one comes first on doit's `PATH`; a shebang's interpreter is
-  whatever is installed at that path. A different `bash` earlier on
-  `PATH` runs instead of the one you expect.
+- **The interpreter's own updates.** The gate runs only an interpreter
+  that only root can change (the file and every directory above it are
+  owned by root and not writable by group or others), and an approval is
+  for that interpreter and those bytes together. A root-owned interpreter
+  that root replaces (an OS update) is not detected.
 - **The interpreter's start-up files.** zsh reads `/etc/zshenv` and
   `~/.zshenv` (or `$ZDOTDIR/.zshenv`) before every script; bash reads
   the file named by `BASH_ENV` when that is set in doit's environment.
@@ -332,7 +356,7 @@ Key parameters:
 
 Script-hash events carry two additional fields:
 
-- `script_hash` — the approved content hash (`sha256:…`)
+- `script_hash` — the approval key (`sha256:…` over the interpreter path and the script contents)
 - `script_path` — the resolved script path at the time of the event
 
 The `policy_rule_id` distinguishes the event type: `script-hash-approved`

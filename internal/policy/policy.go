@@ -5,6 +5,8 @@ package policy
 
 import (
 	"context"
+
+	"github.com/marcelocantos/doit/internal/shell"
 )
 
 // Decision represents the outcome of policy evaluation.
@@ -39,8 +41,8 @@ type Result struct {
 }
 
 // Request is the structured input to the policy engine.
-// The engine treats Command as an opaque string; shell composition (&&, |, ;,
-// redirects, subshells) is left to the shell and is never parsed by doit.
+// Command is the exact string sh -c runs. Rules read it as the shell
+// will (see view.go), never as space-separated text.
 type Request struct {
 	Command       string // raw command string passed to sh -c
 	Cwd           string
@@ -55,6 +57,12 @@ type Request struct {
 	// command should take. Zero means not set. Rules may compare it to
 	// command-specific heuristics (e.g. `sleep N` with N >> expected).
 	ExpectedDurationSeconds int
+
+	// The parsed form of Command, filled on first use by view().
+	parsed    bool
+	parsedFor string
+	script    *shell.Script
+	parseErr  error
 }
 
 // EvalInfo carries policy evaluation metadata through context for audit logging.

@@ -63,10 +63,32 @@ L1 hardcoded rules permanently block a small set of irreversible operations
 that have no legitimate use in an automated context:
 
 - `rm -r /`, `rm -r .`, `rm -r ..`, `rm -r ~` (recursive removal of root,
-  cwd, parent, or home).
+  cwd, parent, or home), and of the system directories, in any spelling
+  the shell resolves to them (`'/'`, `/"usr"`, `/[u]sr`, `"$HOME"`), in any
+  command the line runs (after `&&`, in `$( )`, behind `sudo` or `env`,
+  inside `eval` or `sh -c`), and whenever a word the shell expands could
+  make it one (`rm -rf "$DIR"`).
+- Any command doit cannot read the way sh will (`deny-unreadable`): it
+  could be one of the above.
 
-These rules cannot be bypassed with `--retry` or user elicitation. There is
-exactly one hardcoded rule today; others could be added.
+These rules cannot be bypassed with `--retry`, user elicitation or a human
+approval token. The protected paths are `/`, the system directories
+(`/usr`, `/etc`, `/var`, `/private/var`, `/private/etc`, `/Applications`,
+`/Library`, `/System`, `/Users`, `/home`, ...), `/private`, `/Volumes` and
+each volume root, home directories, and the working directory and every
+ancestor of it (`.`, `..`, `../..`, or an absolute path). `xargs rm`
+(operands from input) and `find -exec`/`-execdir`/`-ok rm` and
+`find -delete` (operands from find) are judged with those operands
+unknown, so `find . -delete` and `... | xargs rm` are refused; a name that
+is a symlink to `rm` when the command is evaluated is `rm`.
+
+Not covered: a copy or hard link of `rm` under another name, or a link
+made earlier in the same command line (`ln -s /bin/rm d; ./d -rf /`);
+other programs and interpreters that delete (`python3 -c
+'shutil.rmtree(...)'`, `perl -e`), and programs that run commands from
+configuration (`git -c core.pager=...`, aliases in git config files);
+scripts; and paths reached through a symlink or relative to a directory
+changed earlier in the line (`cd / && rm -rf usr`).
 
 ### 2. Common risky patterns (default config rules)
 
@@ -165,9 +187,11 @@ only the Bash tool. Other execution paths exist and are not covered:
   arbitrary code.
 
 - **`doit_execute` with `bash -c "…"`** executing inline commands. Inline
-  shell strings pass through L1/L2/L3 evaluation as opaque text. L1 Starlark
-  rules and config rules inspect the first token of the command; they do not
-  parse compound inline strings deeply. L3 evaluates the full string, but is
+  shell strings pass through L1/L2/L3 evaluation. L1 and L2 read the
+  string as sh will, including `sh -c` and `eval` strings with literal
+  contents, so their deny rules see the inner commands; a `-c` string
+  whose value is not known (`sh -c "$X"`) is treated as possibly any
+  command, which the permanent rule refuses. L3 evaluates the full string, but is
   subject to prompt injection. This is a known gap documented in
   [STABILITY.md](../STABILITY.md) under script-hash detection scope.
 
@@ -176,9 +200,10 @@ only the Bash tool. Other execution paths exist and are not covered:
 The L3 evaluator receives the command string, cwd, justification, and safety
 argument in its prompt. An adversarially crafted command or justification can
 attempt to manipulate the LLM into issuing an "allow" decision. The L3 result
-is still subject to user confirmation via elicitation in most cases — but if
-the user has established a broad L2 "allow always" pattern that matches the
-injected command, it may bypass L3 entirely.
+is still subject to user confirmation via elicitation in most cases. An L2
+"allow always" entry cannot carry an injected command past L3: it allows
+only the exact command that was approved, on its own, never a longer
+command line that contains it.
 
 Prompt injection into L3 does not guarantee a bypass (the user still sees the
 elicitation), but it can produce misleading reasoning that influences the

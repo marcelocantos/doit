@@ -130,11 +130,36 @@ tiers:
 
 | Capability | Blocked | Why |
 |---|---|---|
-| `make` | `-j` | Parallel make can mask errors |
-| `git push` | `--force`, `-f`, `--force-with-lease` | Force-push destroys remote history |
+| `make` | `-j`, `--jobs` | Parallel make can mask errors |
+| `git push` | `--force`, `-f`, `--force-with-lease`, a `+` or `:` refspec, `--mirror`, `--delete`/`-d`, `--prune` | Force-push or deletion destroys remote history |
 | `git reset` | `--hard` | Discards uncommitted changes |
-| `git checkout` | `.` | Silently discards all changes |
-| `rm` | `-rf /`, `-rf .`, `-rf ~` | Catastrophic deletion (hardcoded, cannot be bypassed) |
+| `git checkout` / `git restore` | `.`, `:/` and other whole-tree pathspecs, `checkout -f` | Silently discards all changes |
+| `rm` | `-rf /`, `-rf .`, `-rf ..` and other ancestors, `-rf ~`, system directories, also via `xargs`, `find -exec`, `find -delete` | Catastrophic deletion (hardcoded, cannot be bypassed) |
+
+### How rules read a command
+
+Rules judge what `sh -c` will run, not the text as written. doit reads the
+command the way the shell does: every simple command it can run (after
+`&&`, `||`, `;`, `|`, `&` and newlines, inside `( )`, `{ }`, `if`/`for`/
+`while`/`case`, function bodies, `$( )`, backquotes and here-documents,
+behind `sudo`, `env`, `command`, `exec`, `nice`, `nohup`, `time` and the
+like, inside `eval` and `sh -c` strings, as the command `xargs` and
+`find -exec` run, and after git's global options and `-c alias.*`), with
+quotes removed. So `rm -rf '/'`, `rm -rf /"usr"` and `echo ok && sudo rm
+-rf /` are the permanently blocked `rm -rf /` and `rm -rf /usr`, and
+`git -C . push origin +main` is a forced push. Long options match as any
+prefix git or getopt would accept (`--force-w`, `--h`, `--jobs`).
+
+A word the shell expands (a variable, a command substitution, a glob, a
+brace or tilde expansion) has no known value before the shell runs. Deny
+rules treat it as possibly matching: `rm -rf "$DIR"`, `rm -rf /us?` and
+`eval "$CMD"` are permanently blocked, and `git push $FLAGS` is denied
+(bypassably) as a possible force-push. Allow rules never vouch for it: a
+command is allowed by L1 only when every command in it is allowed and it
+contains nothing doit cannot see (no expansions, substitutions,
+assignments or redirections). A command doit cannot parse the way sh
+would is permanently blocked (`deny-unreadable`), because it could be any
+command.
 
 ### Rule types
 
@@ -175,7 +200,7 @@ Inspecting a single `bash foo.sh` invocation tells the policy engine
 nothing about what the script will do once it runs. doit adds a tier-0
 gate (before L1/L2/L3) that fires on plain shell-script invocations and
 asks the user for an explicit approval keyed by SHA-256 of the script
-contents.
+contents together with the interpreter that runs them.
 
 - First encounter: doit elicits the user with the resolved path, size,
   hash, and content preview.
@@ -189,6 +214,19 @@ the file has a shell shebang. Pipelines, compound commands and
 non-shell interpreters (python, node) fall through to normal policy.
 Interpreter options that take an argument or change where commands come
 from (`-s`, `-i`, `-o`, `-O`, long options) are refused.
+
+Accepted interpreters: `bash`, `sh` or `zsh` written without a path
+resolve to the first one on doit's `PATH` that only root can change
+(`/bin/bash`, not a user-owned Homebrew `bash` or one in `~/.local/bin`),
+and doit runs that file directly, never a fresh `PATH` lookup. An
+absolute path is accepted when only root can change it. A shebang's
+interpreter must be such a path, or `/usr/bin/env` with a bare name,
+resolved the same way. Any other program named `bash`, `sh` or `zsh`
+(`./bash`, `/tmp/bash`) is an ordinary program: the command goes to
+policy like any other. A bare name with no root-owned candidate on
+`PATH`, or a script whose shebang names a user-owned interpreter, is
+refused. The approval prompt shows the resolved interpreter path, and
+approving `sh run.sh` does not approve `bash run.sh`.
 
 `bash -c '…'`, `sh -c '…'` and `zsh -c '…'` are refused on purpose:
 inline code is not a script file whose content can be approved, and the
@@ -228,10 +266,11 @@ script's own bytes; everything else the run depends on is outside it:
 - **Files the script sources or runs** (`. ./lib.sh`, `source`, other
   scripts and programs it calls), and anything it reads at run time,
   including its own path (`exec "$0"`, `cat "$0"`).
-- **The interpreter.** `bash`, `sh` or `zsh` written without a path is
-  whichever one comes first on doit's `PATH`; a shebang's interpreter is
-  whatever is installed at that path. A different `bash` earlier on
-  `PATH` runs instead of the one you expect.
+- **The interpreter's own updates.** The gate runs only an interpreter
+  that only root can change (the file and every directory above it are
+  owned by root and not writable by group or others), and an approval is
+  for that interpreter and those bytes together. A root-owned interpreter
+  that root replaces (an OS update) is not detected.
 - **The interpreter's start-up files.** zsh reads `/etc/zshenv` and
   `~/.zshenv` (or `$ZDOTDIR/.zshenv`) before every script; bash reads
   the file named by `BASH_ENV` when that is set in doit's environment.

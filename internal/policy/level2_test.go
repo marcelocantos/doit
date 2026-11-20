@@ -74,30 +74,35 @@ func TestLevel2CapOnlyMatch(t *testing.T) {
 
 func TestLevel2CapSubcmdMatch(t *testing.T) {
 	l2 := NewLevel2(testEntries())
-	result := l2.Evaluate(&Request{Command: "go test ./..."})
+	result := l2.Evaluate(&Request{Command: "go test"})
 	if result.Decision != Allow {
 		t.Errorf("got %v, want allow for go test", result.Decision)
 	}
 	if result.RuleID != "allow-go-test" {
 		t.Errorf("got rule %q, want allow-go-test", result.RuleID)
 	}
+	// A learned allow covers exactly the approved command, never a
+	// longer one that starts with it (defect hunt 2026-11-20 finding 2).
+	if r := l2.Evaluate(&Request{Command: "go test ./..."}); r.Decision == Allow {
+		t.Errorf("go test ./...: allowed by %s", r.RuleID)
+	}
 }
 
-func TestLevel2ArgsGlobMatch(t *testing.T) {
+// An allow entry with flag or argument constraints names a family of
+// commands. It never allows: a learned allow covers exactly one command.
+func TestLevel2FamilyAllowNeverAllows(t *testing.T) {
 	l2 := NewLevel2(testEntries())
-
-	// build artifact → allow
-	result := l2.Evaluate(&Request{Command: "git rm build/foo.o"})
-	if result.Decision != Allow || result.RuleID != "allow-git-rm-build" {
-		t.Errorf("build artifact: got decision=%v rule=%q, want allow by allow-git-rm-build",
-			result.Decision, result.RuleID)
+	for _, cmd := range []string{"git rm build/foo.o", "git rm dist/bundle.js"} {
+		r := l2.Evaluate(&Request{Command: cmd})
+		if r.Decision == Allow {
+			t.Errorf("%s: allowed by %s", cmd, r.RuleID)
+		}
+		if r.RuleID != "escalate-git-rm-source" {
+			t.Errorf("%s: rule %q, want the later escalate entry", cmd, r.RuleID)
+		}
 	}
-
-	// dist artifact → allow
-	result = l2.Evaluate(&Request{Command: "git rm dist/bundle.js"})
-	if result.Decision != Allow || result.RuleID != "allow-git-rm-build" {
-		t.Errorf("dist artifact: got decision=%v rule=%q, want allow by allow-git-rm-build",
-			result.Decision, result.RuleID)
+	if r := l2.Evaluate(&Request{Command: "npm install lodash"}); r.Decision == Allow {
+		t.Errorf("npm install lodash: allowed by %s", r.RuleID)
 	}
 }
 
@@ -126,17 +131,6 @@ func TestLevel2HasFlagsMatch(t *testing.T) {
 	result = l2.Evaluate(&Request{Command: "npm install --global lodash"})
 	if result.Decision != Deny {
 		t.Errorf("npm --global: got %v, want deny", result.Decision)
-	}
-}
-
-func TestLevel2NoFlagsMatch(t *testing.T) {
-	l2 := NewLevel2(testEntries())
-
-	// npm install (local) → allow
-	result := l2.Evaluate(&Request{Command: "npm install lodash"})
-	if result.Decision != Allow || result.RuleID != "allow-npm-install" {
-		t.Errorf("npm local: got decision=%v rule=%q, want allow by allow-npm-install",
-			result.Decision, result.RuleID)
 	}
 }
 
@@ -246,5 +240,29 @@ func TestExtractPositionalArgs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A learned deny covers every command the shell may run, including
+// those after operators, inside substitutions, behind wrappers, and any
+// whose words are unknown until the shell runs.
+func TestLevel2DenyCoversEveryCommandTheShellMayRun(t *testing.T) {
+	l2 := NewLevel2([]PolicyEntry{{
+		ID: "deny-git-push", Match: MatchCriteria{Cap: "git", Subcmd: "push"},
+		Decision: "deny", Approved: true,
+	}})
+	for _, cmd := range []string{
+		"git push", "'git' push --force", "echo ok && git push", "echo $(git push)",
+		"sudo git push", "/usr/bin/git push", `sh -c "git push"`, "eval git push",
+		"$GIT push", "git $SUB", "$CMD",
+	} {
+		if r := l2.Evaluate(&Request{Command: cmd}); r.Decision != Deny {
+			t.Errorf("%q: %v, want deny", cmd, r.Decision)
+		}
+	}
+	for _, cmd := range []string{"git status", "echo git push", `git "pu"sh2`} {
+		if r := l2.Evaluate(&Request{Command: cmd}); r.Decision == Deny {
+			t.Errorf("%q: denied", cmd)
+		}
 	}
 }

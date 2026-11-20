@@ -15,10 +15,13 @@ package script
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -32,9 +35,17 @@ type Invocation struct {
 	// OriginalArg is the script argument as it appeared in the command.
 	// It becomes the script's $0, exactly as a shell would set it.
 	OriginalArg string
-	// Program is the interpreter as written ("bash", "/bin/bash"). Empty
-	// for direct execution, where the shebang names it.
+	// Program is the interpreter as written ("bash", "/bin/bash"), or
+	// for direct execution as the shebang names it ("/bin/sh", or "bash"
+	// for "#!/usr/bin/env bash"). It becomes the interpreter's argv[0].
 	Program string
+	// InterpreterPath is the real path of the program that runs: a file
+	// that only root can change (see trustedExecutable). The gate
+	// executes this path, never a fresh PATH lookup, and an approval is
+	// for this interpreter and these bytes together (ApprovalKey).
+	InterpreterPath string
+	// shebangFlags are the options on a direct script's shebang line.
+	shebangFlags []string
 	// Flags are interpreter options that appeared before the script path.
 	Flags []string
 	// Args are the arguments that followed the script path.
@@ -86,6 +97,10 @@ func checkOption(opt string) error {
 // The bytes travel in the argument vector, so later writes to the file
 // cannot change what runs, and $0 is the path as written, so
 // dirname "$0" is the script's real directory.
+//
+// argv[0] is the interpreter as written; the program that runs is
+// inv.InterpreterPath. A direct script's bytes must still name the
+// interpreter that was resolved when it was detected.
 func (inv *Invocation) Command(body []byte) ([]string, error) {
 	if err := CheckRunnable(body); err != nil {
 		return nil, err
@@ -99,12 +114,73 @@ func (inv *Invocation) Command(body []byte) ([]string, error) {
 		if !shell {
 			return nil, errors.New("script has no shell shebang")
 		}
-		argv = append(argv, prog...)
+		name, flags := shebangProgram(prog)
+		if name != inv.Program || !slices.Equal(flags, inv.shebangFlags) {
+			return nil, errors.New("script's shebang changed while it was being read")
+		}
+		argv = append(append(argv, name), flags...)
 	} else {
 		argv = append(append(argv, inv.Program), inv.Flags...)
 	}
 	argv = append(argv, "-c", string(body), inv.OriginalArg)
 	return append(argv, inv.Args...), nil
+}
+
+// shebangProgram returns the interpreter a shebang names and its
+// options: "#!/usr/bin/env bash" names bash, found on PATH.
+func shebangProgram(fields []string) (string, []string) {
+	if filepath.Base(fields[0]) == "env" && len(fields) == 2 {
+		return fields[1], nil
+	}
+	return fields[0], fields[1:]
+}
+
+// ApprovalKey identifies what a script approval allows to run: these
+// bytes, run by the interpreter at interpreterPath. Approving a script
+// for one interpreter does not approve it for another.
+func ApprovalKey(interpreterPath string, body []byte) string {
+	h := sha256.New()
+	h.Write([]byte("doit script approval v2\x00"))
+	h.Write([]byte(interpreterPath))
+	h.Write([]byte{0})
+	h.Write(body)
+	return HashPrefix + hex.EncodeToString(h.Sum(nil))
+}
+
+// ResolveInterpreter returns the real path of the root-owned program an
+// interpreter as written (a bare name, or an absolute path) runs as.
+func ResolveInterpreter(program string) (string, error) {
+	if filepath.IsAbs(program) {
+		return trustedExecutable(program)
+	}
+	return resolveInterpreter(program)
+}
+
+// resolveInterpreter returns the real path of the root-owned program a
+// bare interpreter name (bash, sh, zsh) runs as: the first candidate on
+// PATH that only root can change. Candidates the user could replace
+// (~/.local/bin/bash, a user-owned Homebrew prefix, a relative PATH
+// entry) are passed over.
+func resolveInterpreter(name string) (string, error) {
+	var skipped []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		real, err := trustedExecutable(cand)
+		if err == nil {
+			return real, nil
+		}
+		skipped = append(skipped, fmt.Sprintf("%s (%v)", cand, err))
+	}
+	if len(skipped) > 0 {
+		return "", fmt.Errorf("no %s on PATH that only root can change; doit runs an approved script only with an interpreter the agent cannot replace, and passed over %s", name, strings.Join(skipped, ", "))
+	}
+	return "", fmt.Errorf("no %s on PATH", name)
 }
 
 // CheckRunnable refuses scripts that cannot run as their approved bytes
@@ -177,28 +253,72 @@ func Detect(command, cwd string) (*Invocation, error) {
 		}
 	}
 
+	// The interpreter must be one doit can vouch for: a bare bash, sh or
+	// zsh, resolved to a root-owned program, or an absolute path to one.
+	// Any other program named bash (./bash, /tmp/bash) is an ordinary
+	// program, and its invocation goes to policy like any other.
+	var interpPath string
+	if interpreter != "direct" {
+		switch {
+		case filepath.IsAbs(program):
+			real, err := trustedExecutable(program)
+			if err != nil {
+				return nil, nil
+			}
+			interpPath = real
+		case strings.ContainsRune(program, '/'):
+			return nil, nil
+		default:
+			real, err := resolveInterpreter(program)
+			if err != nil {
+				return nil, err
+			}
+			interpPath = real
+		}
+	}
 	resolved, err := resolveScriptPath(scriptArg, cwd)
 	if err != nil {
 		return nil, err
 	}
 
+	var shebangFlags []string
 	if interpreter == "direct" {
-		hasShellShebang, err := fileHasShellShebang(resolved)
+		prog, err := fileShellShebang(resolved)
 		if err != nil {
 			return nil, err
 		}
-		if !hasShellShebang {
+		if prog == nil {
 			return nil, nil
 		}
+		name, opts := shebangProgram(prog)
+		switch {
+		case filepath.IsAbs(name):
+			real, err := trustedExecutable(name)
+			if err != nil {
+				return nil, fmt.Errorf("script %s names interpreter %s, which doit cannot vouch for (%v); doit runs an approved script only with an interpreter only root can change", resolved, name, err)
+			}
+			interpPath = real
+		case strings.ContainsRune(name, '/'):
+			return nil, fmt.Errorf("script %s names interpreter %s by a relative path", resolved, name)
+		default:
+			real, err := resolveInterpreter(name)
+			if err != nil {
+				return nil, err
+			}
+			interpPath = real
+		}
+		program, shebangFlags = name, opts
 	}
 
 	return &Invocation{
-		Interpreter:  interpreter,
-		ResolvedPath: resolved,
-		OriginalArg:  scriptArg,
-		Program:      program,
-		Flags:        flags,
-		Args:         args,
+		Interpreter:     interpreter,
+		ResolvedPath:    resolved,
+		OriginalArg:     scriptArg,
+		Program:         program,
+		InterpreterPath: interpPath,
+		shebangFlags:    shebangFlags,
+		Flags:           flags,
+		Args:            args,
 	}, nil
 }
 
@@ -367,23 +487,26 @@ func resolveScriptPath(scriptArg, cwd string) (string, error) {
 	return path, nil
 }
 
-// fileHasShellShebang returns true if the file starts with a shebang
-// that names bash, sh, or zsh as the interpreter, and an error if it does
-// but in a form the gate cannot run.
-func fileHasShellShebang(path string) (bool, error) {
+// fileShellShebang returns the shebang fields when the file starts with
+// a shebang that names bash, sh, or zsh as the interpreter (nil when it
+// does not), and an error if it does but in a form the gate cannot run.
+func fileShellShebang(path string) ([]string, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false, fmt.Errorf("open script %s: %w", path, err)
+		return nil, fmt.Errorf("open script %s: %w", path, err)
 	}
 	defer f.Close()
 
 	buf := make([]byte, 256)
 	n, err := f.Read(buf)
 	if err != nil && n == 0 {
-		return false, fmt.Errorf("read script %s: %w", path, err)
+		return nil, fmt.Errorf("read script %s: %w", path, err)
 	}
-	_, shell, err := parseShebang(buf[:n])
-	return shell, err
+	prog, shell, err := parseShebang(buf[:n])
+	if err != nil || !shell {
+		return nil, err
+	}
+	return prog, nil
 }
 
 // parseShebang returns the program and options the kernel would start for
