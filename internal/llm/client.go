@@ -27,11 +27,6 @@ type Client struct {
 	// Timeout is the per-prompt deadline. Zero defaults to 60s.
 	Timeout time.Duration
 
-	// WorkDir is the working directory for the spawned claude process,
-	// used for CLAUDE.md discovery and any other cwd-relative context.
-	// Empty inherits the caller's cwd.
-	WorkDir string
-
 	// DisallowTools is a comma-separated list passed to --disallowedTools.
 	// Empty omits the flag.
 	DisallowTools string
@@ -45,6 +40,9 @@ type Client struct {
 	// leaves it nil, which uses exec.CommandContext.
 	CommandFunc func(ctx context.Context, name string, args ...string) *exec.Cmd
 }
+
+// reviewerDir is the working directory of every reviewer process.
+const reviewerDir = "/"
 
 // ModelName returns the configured model name (implements policy.ModelNamer).
 // Returns "default" when no model is set, matching what the claude CLI uses.
@@ -82,9 +80,12 @@ func (c *Client) Prompt(ctx context.Context, prompt string) (string, error) {
 	}
 	cmd := cmdFn(ctx, "claude", args...)
 	cmd.Env = filterEnv(os.Environ())
-	if c.WorkDir != "" {
-		cmd.Dir = c.WorkDir
-	}
+	// The reviewer never starts in the tree it reviews, or anywhere an
+	// agent running as the user can write: Claude Code reads CLAUDE.md
+	// and .claude/ settings (whose hooks are programs) at and above its
+	// working directory, and runs git there, which reads a repository's
+	// config. "/" is writable only by root.
+	cmd.Dir = reviewerDir
 
 	out, err := cmd.Output()
 	if err != nil {

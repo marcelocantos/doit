@@ -307,10 +307,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 	// returns, there is no "L3 policy engine not available" window,
 	// and each prompt is stateless.
 	if cfg.Policy.Level3Enabled {
-		workDir := opts.ProjectRoot
-		if workDir == "" {
-			workDir, _ = os.Getwd()
-		}
 		timeout := cfg.Policy.Level3TimeoutDuration()
 
 		fastModel := cfg.Policy.Level3FastModel
@@ -320,7 +316,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 		fastClient := &llm.Client{
 			Model:           fastModel,
 			Timeout:         timeout,
-			WorkDir:         workDir,
 			DisallowTools:   "Bash,Read,Write,Edit,Glob,Grep",
 			SkipPermissions: true,
 		}
@@ -333,7 +328,6 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 			deepClient := &llm.Client{
 				Model:           deepModel,
 				Timeout:         timeout,
-				WorkDir:         workDir,
 				DisallowTools:   "Bash,Read,Write,Edit,Glob,Grep",
 				SkipPermissions: true,
 			}
@@ -1621,7 +1615,7 @@ func (e *Engine) evaluatePolicy(ctx context.Context, args []string, req Request,
 	capName := args[0]
 	tier := cap.TierRead
 	if c, lookupErr := e.reg.Lookup(capName); lookupErr == nil {
-		tier = cap.EffectiveTier(c, args[1:], req.Cwd)
+		tier = c.Tier()
 	}
 	segments = append(segments, capName)
 	tiers = append(tiers, tier.String())

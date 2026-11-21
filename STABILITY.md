@@ -309,14 +309,16 @@ built-in capability is currently marked sensitive.
 |---|---|---|---|
 | Catastrophic rm | rm | `-r`/`-R` with `/`, `.`, `..`, `~` | Stable |
 
-### `rm` per-target tier (reflects reversibility via git-tracked status)
+### `rm` tier
+
+`rm` is dangerous whatever it removes. Until 🎯T70 a non-recursive `rm` of
+git-tracked files was labelled write, which meant running `git` on the
+inspected tree during evaluation, and git runs programs that tree's
+configuration names. The tier is an audit label only.
 
 | Target | Tier | Stability |
 |---|---|---|
-| `rm <git-tracked file>` (non-recursive) | write (recoverable via `git checkout HEAD -- <path>`) | Needs review |
-| `rm <untracked file>` | dangerous (irrecoverable) | Stable |
-| `rm -r <anything>` | dangerous (sub-tree recovery is harder) | Stable |
-| `rm <path outside any git repo>` | dangerous (conservative) | Stable |
+| `rm <anything>` | dangerous | Stable |
 
 ### Default config rules (bypassable with --retry)
 

@@ -33,9 +33,6 @@ const (
 )
 
 const (
-	// maxRotationHops bounds how many rotations one append follows back
-	// to find the file this logger last wrote to.
-	maxRotationHops = 64
 	// maxArchiveSuffix bounds the search for an unused archive name.
 	maxArchiveSuffix = 1000
 	// tornKeepBytes bounds how much of a removed torn tail its record keeps.
@@ -518,27 +515,38 @@ func (l *Logger) repairTorn(f *os.File, off int64, torn []byte) error {
 // its archive; the logger walks back until it reaches the archive with
 // its anchor, checks the anchor there, then reads forward through every
 // file to the current one.
+//
+// The walk has no fixed length: another logger sharing the file may have
+// rotated any number of times since this one last appended (defect hunt
+// C 2026-11-20, C18: a bound of 64 locked such a logger out until it was
+// restarted). It ends because a chain that reaches a file it has already
+// visited is refused. Archives are not held open between the two passes,
+// so a long chain does not exhaust file descriptors; each is reopened
+// for the forward pass and must still be the file the backward pass saw.
 func (l *Logger) followRotation(cur *os.File, curInfo os.FileInfo) error {
-	type file struct {
-		f    *os.File
+	type archive struct {
+		name string
 		info os.FileInfo
 	}
-	// Archives are opened read-only; closing them flushes nothing, so their
-	// close errors carry no information and are not reported.
-	var newer []file // archives newer than the anchor's file, newest first
-	defer func() {
-		for _, a := range newer {
-			a.f.Close()
+	var newer []archive // archives newer than the anchor's file, newest first
+	visited := []os.FileInfo{curInfo}
+	seen := func(info os.FileInfo) bool {
+		for _, v := range visited {
+			if os.SameFile(v, info) {
+				return true
+			}
 		}
-	}()
+		return false
+	}
 	dir := filepath.Dir(l.path)
 	next := cur
-	var anchorFile file
-	for hops := 0; ; hops++ {
-		if hops == maxRotationHops {
-			return fmt.Errorf("audit log was rotated more than %d times since this server saw seq %d", maxRotationHops, l.seq)
-		}
+	var anchorFile *os.File
+	var anchorInfo os.FileInfo
+	for {
 		first, err := l.firstEntry(next)
+		if next != cur {
+			next.Close() // read-only: closing flushes nothing
+		}
 		if err != nil || first.RotatedFrom == "" {
 			if next == cur {
 				return fmt.Errorf("audit log was replaced: it is not the file this server wrote to (seq %d) and does not begin with a rotation record", l.seq)
@@ -559,26 +567,44 @@ func (l *Logger) followRotation(cur *os.File, curInfo os.FileInfo) error {
 			return fmt.Errorf("stat audit archive %s: %w", name, err)
 		}
 		if os.SameFile(ainfo, l.file) {
-			defer af.Close()
-			anchorFile = file{af, ainfo}
+			anchorFile, anchorInfo = af, ainfo
 			break
 		}
 		if !ainfo.Mode().IsRegular() {
 			af.Close()
 			return fmt.Errorf("audit archive %s is not a regular file", name)
 		}
-		newer = append(newer, file{af, ainfo})
+		if seen(ainfo) {
+			af.Close()
+			return fmt.Errorf("audit log rotation chain loops back to archive %s before reaching the file this server wrote to (seq %d)", name, l.seq)
+		}
+		visited = append(visited, ainfo)
+		newer = append(newer, archive{name, ainfo})
 		next = af
 	}
-	if err := l.checkAnchor(anchorFile.f, anchorFile.info.Size()); err != nil {
-		return fmt.Errorf("in archive %s: %w", filepath.Base(anchorFile.f.Name()), err)
+	defer anchorFile.Close()
+	if err := l.checkAnchor(anchorFile, anchorInfo.Size()); err != nil {
+		return fmt.Errorf("in archive %s: %w", filepath.Base(anchorFile.Name()), err)
 	}
-	if err := l.advance(anchorFile.f, anchorFile.info, l.end, false); err != nil {
+	if err := l.advance(anchorFile, anchorInfo, l.end, false); err != nil {
 		return err
 	}
 	for i := len(newer) - 1; i >= 0; i-- {
-		if err := l.advance(newer[i].f, newer[i].info, 0, false); err != nil {
-			return err
+		a := newer[i]
+		af, err := os.OpenFile(filepath.Join(dir, a.name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return fmt.Errorf("reopen audit archive %s: %w", a.name, err)
+		}
+		info, err := af.Stat()
+		if err == nil && !os.SameFile(info, a.info) {
+			err = fmt.Errorf("it was replaced while the rotation chain was being checked")
+		}
+		if err == nil {
+			err = l.advance(af, info, 0, false)
+		}
+		af.Close()
+		if err != nil {
+			return fmt.Errorf("audit archive %s: %w", a.name, err)
 		}
 	}
 	return l.advance(cur, curInfo, 0, true)

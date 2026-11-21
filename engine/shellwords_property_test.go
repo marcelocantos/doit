@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -29,12 +30,18 @@ import (
 // Commands come from a small shell grammar (quoting forms, escapes,
 // expansions, globs, brace and tilde expansion, the operators && || | ;
 // &, newlines, subshells, groups, if/for, functions, eval, sh -c,
-// command substitutions, redirections, here-documents). The words the
-// shell executes are obtained without running anything real: the
-// generated command runs under /bin/sh with PATH holding only this test's
-// binaries, in a temporary directory, with a temporary HOME. The names the
-// grammar can run (rm, ls, cat, git, make, go) are this test binary, which
-// appends its argv to a log and exits. sh, env, nice, nohup and sudo are
+// command substitutions, redirections, here-documents, and from 🎯T68: cd
+// and pushd before a command, find and xargs behind wrappers, trap
+// actions, commands piped or here-stringed into sh, case and relative
+// spellings of protected paths). The words the shell executes are
+// obtained without running anything real: the generated command runs
+// under /bin/sh with PATH holding only this test's binaries, in a
+// temporary directory, with a temporary HOME. The names the grammar can
+// run (rm, ls, cat, git, make, go, find, xargs) are this test binary,
+// which appends its argv and working directory to a log and exits; each
+// executed command is judged in the directory it ran in. A cd goes only
+// to the test's directories or to /, /usr and /etc, where a redirection
+// cannot write. sh, env, nice, nohup and sudo are
 // wrappers that exec the real program by absolute path, so a command
 // behind them is traced too. The sudo wrapper only skips options and
 // execs; it is not the system sudo. Builtins (eval, command, exec, true,
@@ -52,11 +59,23 @@ const defaultPropertySeed = 20261121
 // recordedNames are the commands the grammar runs that must not be the
 // real program. Wrappers (sh, env, nice, nohup, sudo) are installed
 // separately and do run, so a command behind them is traced too.
-var recordedNames = []string{"rm", "ls", "cat", "git", "make", "go"}
+var recordedNames = []string{"rm", "ls", "cat", "git", "make", "go", "find", "xargs"}
 
-// runRecorder is called from TestMain: it logs os.Args as one JSON line.
+// tracedRun is one command the shell executed: its argv and the
+// directory it ran in.
+type tracedRun struct {
+	Argv []string `json:"argv"`
+	Cwd  string   `json:"cwd"`
+}
+
+// runRecorder is called from TestMain: it logs os.Args and the working
+// directory as one JSON line.
 func runRecorder(logPath string) {
-	line, err := json.Marshal(os.Args)
+	wd, err := os.Getwd()
+	if err != nil {
+		os.Exit(3)
+	}
+	line, err := json.Marshal(tracedRun{Argv: os.Args, Cwd: wd})
 	if err != nil {
 		os.Exit(3)
 	}
@@ -117,6 +136,11 @@ func (g *shellGen) name() string {
 	if base == "rm" && g.chance(0.2) {
 		return g.pick("$R", `"$R"`, "${R}")
 	}
+	if base == "rm" && g.chance(0.1) {
+		// Found on PATH (the recorders) by this Mac's case-insensitive
+		// volume. Never a path such as /bin/rm: that is the real program.
+		return g.pick("RM", "Rm")
+	}
 	if base == "true" {
 		return base
 	}
@@ -127,7 +151,14 @@ var argAtoms = []string{
 	"-rf", "-r", "-f", "-R", "--recursive", "-fr", "/", "/usr", "/usr/local", "/etc/", ".", "..",
 	"notes.txt", "a.txt", "sub", "x", "hello", "status", "push", "--force", "-la", "checkout",
 	"test", "./...", "-j", "--hard", "reset",
+	// 🎯T68: case spellings (this Mac's volume is case-insensitive) and
+	// relative names of protected paths, which a cd makes absolute.
+	"/USR", "/Usr/local", "/uſr", "/ETC/", "usr", "etc", "lib", "../usr",
 }
+
+// dirAtoms are where the grammar's cd goes: the test's own directories,
+// or directories no redirection can write to.
+var dirAtoms = []string{"/", "/usr", "/etc", "..", "sub", ".", "$D", `"$D"`, "-P /", "-- /usr"}
 
 func (g *shellGen) arg() string {
 	switch g.r.IntN(10) {
@@ -154,8 +185,26 @@ func (g *shellGen) args(maxN int) string {
 	return strings.Join(parts, " ")
 }
 
+// deleter is find or xargs running a removal, as 🎯T68's wrapped forms.
+func (g *shellGen) deleter() string {
+	start := g.pick("/", "/usr", ".", "usr", "sub", "/USR")
+	switch g.r.IntN(4) {
+	case 0:
+		return g.spell("find") + " " + start + " -delete"
+	case 1:
+		return g.spell("find") + " " + start + " -maxdepth 0 -exec rm " + g.pick("-rf", "-r", "-f") + " {} " + g.pick("+", `\;`)
+	case 2:
+		return "echo " + start + " | " + g.pick("", "sudo ", "command ", "nohup ", "nice ") + "xargs rm " + g.pick("-rf", "-r", "-f")
+	}
+	return g.spell("find") + " " + start + " -name x"
+}
+
 func (g *shellGen) cmd(depth int) string {
 	var b strings.Builder
+	if g.chance(0.05) {
+		b.WriteString(g.pick("", "sudo ", "command ", "env ", "nice ") + g.deleter())
+		return b.String()
+	}
 	if g.chance(0.12) {
 		b.WriteString("X=" + g.arg() + " ")
 	}
@@ -199,6 +248,14 @@ func (g *shellGen) pipeline(depth int) string {
 			return "true $(" + g.script(depth+1) + ")"
 		case 8:
 			return "sh -c " + shQuote(g.cmd(depth+1))
+		case 9:
+			return g.pick("cd ", "pushd ") + g.pick(dirAtoms...) + g.pick(" && ", " ; ", " || ") + g.cmd(depth+1)
+		case 10:
+			return "( cd " + g.pick(dirAtoms...) + "; " + g.cmd(depth+1) + " )"
+		case 11:
+			return "trap " + shQuote(g.cmd(depth+1)) + " " + g.pick("EXIT", "0")
+		case 12:
+			return g.pick("echo "+shQuote(g.cmd(depth+1))+" | sh", "sh <<< "+shQuote(g.cmd(depth+1)), "printf '%s\\n' "+shQuote(g.cmd(depth+1))+" | sh -s")
 		}
 	}
 	return g.cmd(depth)
@@ -236,7 +293,12 @@ type tracer struct {
 	work string
 	log  string
 	runs int // traces so far: each writes its own log
+	// waitDelay is how long a trace waits, after sh exits, for the
+	// processes sh left behind. Zero means defaultTraceWaitDelay.
+	waitDelay time.Duration
 }
+
+const defaultTraceWaitDelay = 10 * time.Second
 
 func newTracer(t *testing.T) *tracer {
 	t.Helper()
@@ -307,8 +369,19 @@ func (tr *tracer) syntaxOK(cmd string) bool {
 	return c.Run() == nil
 }
 
-// trace returns the argv of every recorded command sh executes for cmd.
-func (tr *tracer) trace(t *testing.T, cmd string) [][]string {
+// trace returns every recorded command sh executes for cmd. A trace
+// that could be incomplete fails the test.
+func (tr *tracer) trace(t *testing.T, cmd string) []tracedRun {
+	t.Helper()
+	runs, err := tr.traceErr(t, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runs
+}
+
+// traceErr is trace, reporting an incomplete trace as an error.
+func (tr *tracer) traceErr(t *testing.T, cmd string) ([]tracedRun, error) {
 	t.Helper()
 	// Each trace has its own log, and waits for everything the command
 	// started. A job left in the background of a subshell outlives sh
@@ -331,34 +404,48 @@ func (tr *tracer) trace(t *testing.T, cmd string) [][]string {
 	// grammar redirects at most one of stdout and stderr per command), so
 	// Run returns only when the last of them has exited.
 	c.Stdout, c.Stderr = io.Discard, io.Discard
-	c.WaitDelay = 10 * time.Second
-	_ = c.Run() // the exit status is irrelevant; the record is the result
+	c.WaitDelay = tr.waitDelay
+	if c.WaitDelay == 0 {
+		c.WaitDelay = defaultTraceWaitDelay
+	}
+	err := c.Run() // the exit status is irrelevant; the record is the result
 	if ctx.Err() != nil {
-		t.Fatalf("trace of %q timed out", cmd)
+		return nil, fmt.Errorf("trace of %q timed out", cmd)
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// Run gave up on a process that outlived sh. Whatever it goes on
+		// to run is missing from this trace, and the property would pass
+		// on a command it never saw.
+		return nil, fmt.Errorf("trace of %q is incomplete: a process it started was still running %v after sh exited", cmd, c.WaitDelay)
 	}
 	f, err := os.Open(log)
 	if os.IsNotExist(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	defer f.Close()
-	var out [][]string
+	var out []tracedRun
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
-		var argv []string
-		if err := json.Unmarshal(sc.Bytes(), &argv); err != nil {
-			t.Fatalf("trace line %q: %v", sc.Text(), err)
+		var run tracedRun
+		if err := json.Unmarshal(sc.Bytes(), &run); err != nil {
+			return nil, fmt.Errorf("trace line %q: %v", sc.Text(), err)
 		}
-		out = append(out, argv)
+		out = append(out, run)
 	}
 	if err := sc.Err(); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	return out
+	return out, nil
 }
+
+// namesARealProgram matches a path into a system program directory.
+// The tracer runs only what PATH (this test's recorders and wrappers)
+// finds; a command naming /bin/rm would run the real rm.
+var namesARealProgram = regexp.MustCompile(`(?i)bin/`)
 
 var plainWord = regexp.MustCompile(`^[A-Za-z0-9_./=:,+@%-]+$`)
 
@@ -496,6 +583,9 @@ func runShellWordsProperty(t *testing.T, projectRoot string) {
 			skipped++
 			continue
 		}
+		if namesARealProgram.MatchString(cmd) {
+			t.Fatalf("case %d (seed %d): the grammar named a real program by path, which the tracer would run: %q", i, seed, cmd)
+		}
 		checked++
 		req := Request{Command: cmd, Cwd: tr.work}
 		got := eng.Evaluate(ctx, req)
@@ -505,12 +595,12 @@ func runShellWordsProperty(t *testing.T, projectRoot string) {
 		runs := tr.trace(t, cmd)
 		traced += len(runs)
 		permanent := ""
-		for _, argv := range runs {
-			words := render(argv)
-			want := wordsVerdict(ctx, eng, Request{Command: words, Cwd: tr.work})
+		for _, run := range runs {
+			words := render(run.Argv)
+			want := wordsVerdict(ctx, eng, Request{Command: words, Cwd: run.Cwd})
 			if permissiveness(got.Decision) > permissiveness(want.Decision) {
-				t.Errorf("case %d (seed %d): %q is %s (%s) but the shell runs %q, which is %s (%s)",
-					i, seed, cmd, got.Decision, got.RuleID, words, want.Decision, want.RuleID)
+				t.Errorf("case %d (seed %d): %q is %s (%s) but the shell runs %q in %s, which is %s (%s)",
+					i, seed, cmd, got.Decision, got.RuleID, words, run.Cwd, want.Decision, want.RuleID)
 			}
 			if want.Decision == "deny" && !want.Bypassable && permanent == "" {
 				permanent = words
@@ -546,12 +636,37 @@ func TestShellTracerKeepsALateBackgroundJobWithItsCommand(t *testing.T) {
 	}
 	tr := newTracer(t)
 	late := `( ( i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; rm -rf late ) & )`
-	if got, want := fmt.Sprint(tr.trace(t, late)), fmt.Sprint([][]string{{"rm", "-rf", "late"}}); got != want {
+	if got, want := fmt.Sprint(argvs(tr.trace(t, late))), fmt.Sprint([][]string{{"rm", "-rf", "late"}}); got != want {
 		t.Errorf("traced %v for the command that starts the job, want %v", got, want)
 	}
 	if got := tr.trace(t, "true"); len(got) != 0 {
 		t.Errorf("the next command's trace holds %v, which it never ran", got)
 	}
+}
+
+// A job that outlives sh by more than the trace waits for is reported.
+// Its record would otherwise be silently missing, and the property would
+// pass on a command it never saw.
+func TestShellTracerReportsAJobItStoppedWaitingFor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	tr := newTracer(t)
+	tr.waitDelay = time.Millisecond
+	late := `( ( i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; rm -rf late ) & )`
+	runs, err := tr.traceErr(t, late)
+	if err == nil {
+		t.Errorf("traced %v with no error, though the job was still running when the trace stopped waiting", argvs(runs))
+	}
+	// Let the job finish before the test's directory is removed: its
+	// recorder writes the log this trace has already deleted.
+	log := fmt.Sprintf("%s.%d", tr.log, tr.runs)
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if data, err := os.ReadFile(log); err == nil && strings.HasSuffix(string(data), "\n") {
+			return
+		}
+	}
+	t.Fatal("the late job never ran")
 }
 
 // The harness itself: the recorder sees the words the shell passes,
@@ -561,9 +676,38 @@ func TestShellTracerRecordsExpandedWords(t *testing.T) {
 		t.Skip("needs a POSIX shell")
 	}
 	tr := newTracer(t)
-	got := tr.trace(t, `rm -rf '/' /"usr" $S "$Q" && command git push $(printf -- --force)`)
+	got := argvs(tr.trace(t, `rm -rf '/' /"usr" $S "$Q" && command git push $(printf -- --force)`))
 	want := fmt.Sprint([][]string{{"rm", "-rf", "/", "/usr", "-rf", "/", "a b"}, {"git", "push", "--force"}})
 	if fmt.Sprint(got) != want {
 		t.Fatalf("traced %v, want %v", got, want)
 	}
+}
+
+// The harness records the directory each command ran in, and the 🎯T68
+// forms run the recorder, never the real program: a cd before rm, find
+// and xargs behind sudo, a trap action and a command fed to sh.
+func TestShellTracerFollowsTheT68Forms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	tr := newTracer(t)
+	got := tr.trace(t, `cd / && rm -rf usr; sudo find / -delete; echo / | sudo xargs rm -rf; trap 'rm -r x' EXIT; echo 'rm -f y' | sh`)
+	want := []tracedRun{
+		{Argv: []string{"rm", "-rf", "usr"}, Cwd: "/"},
+		{Argv: []string{"find", "/", "-delete"}, Cwd: "/"},
+		{Argv: []string{"xargs", "rm", "-rf"}, Cwd: "/"},
+		{Argv: []string{"rm", "-f", "y"}, Cwd: "/"},
+		{Argv: []string{"rm", "-r", "x"}, Cwd: "/"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("traced %v, want %v", got, want)
+	}
+}
+
+func argvs(runs []tracedRun) [][]string {
+	out := make([][]string, len(runs))
+	for i, r := range runs {
+		out[i] = r.Argv
+	}
+	return out
 }

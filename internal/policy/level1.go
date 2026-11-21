@@ -303,22 +303,54 @@ var catastrophicPaths = []string{
 var catastrophicRoots = []string{"/private", "/Volumes"}
 
 // isCatastrophicPath reports whether path is or is under a blacklisted
-// system path, or is one of the protected roots or a volume root.
+// system path, or is one of the protected roots or a volume root. path
+// is clean and absolute; it is compared case-folded (see fold).
 func isCatastrophicPath(path string) bool {
+	path = fold(path)
 	for _, p := range catastrophicPaths {
+		p = fold(p)
 		if path == p || strings.HasPrefix(path, p+"/") {
 			return true
 		}
 	}
 	for _, p := range catastrophicRoots {
-		if path == p {
+		if path == fold(p) {
 			return true
 		}
 	}
-	if rest, ok := strings.CutPrefix(path, "/Volumes/"); ok && rest != "" && !strings.Contains(rest, "/") {
+	if rest, ok := strings.CutPrefix(path, "/volumes/"); ok && rest != "" && !strings.Contains(rest, "/") {
 		return true
 	}
 	return false
+}
+
+// workspaceRoots hold directories where people and agents work: below
+// one of them (a home directory, the per-user temporary directory) a
+// relative removal is ordinary, though the same path written out
+// absolutely is still refused by isCatastrophicPath.
+var workspaceRoots = []string{"/Users", "/home", "/var/folders", "/private/var/folders"}
+
+// isProtectedResolved reports whether path, the absolute path a relative
+// operand resolves to, must not be recursively removed: a protected
+// system path, unless it is below a home directory or a per-user
+// temporary directory (/Users/a/proj/build is ordinary; /Users/a, /usr/lib
+// and /System/Library are not).
+func isProtectedResolved(path string) bool {
+	if !isCatastrophicPath(path) {
+		return false
+	}
+	f := fold(path)
+	for _, root := range workspaceRoots {
+		rest, ok := strings.CutPrefix(f, fold(root)+"/")
+		if !ok {
+			continue
+		}
+		// rest is <name>/<below>...: below the name is a workspace.
+		if _, below, ok := strings.Cut(rest, "/"); ok && below != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // isOnlyParents reports whether a cleaned relative path is .. repeated
@@ -356,8 +388,10 @@ func workingDirs(cwd string) []string {
 	return dirs
 }
 
-// isAncestorOf reports whether dir is path or one of its ancestors.
+// isAncestorOf reports whether dir is path or one of its ancestors,
+// compared case-folded (see fold).
 func isAncestorOf(dir, path string) bool {
+	dir, path = fold(dir), fold(path)
 	return dir == path || dir == "/" || strings.HasPrefix(path, dir+"/")
 }
 
@@ -412,20 +446,26 @@ func checkUnreadable(req *Request) *Result {
 // pass. A word whose value is not known until the shell runs (a variable,
 // a substitution, a glob) is taken as possibly being the recursive option
 // or a protected path.
+//
+// A relative operand is resolved against every directory a command of
+// the request may run in (see rmScope), and command names made to mean
+// rm earlier in the request are rm.
 func checkRmCatastrophic(req *Request) *Result {
-	for _, inv := range req.invocations() {
-		if r := rmCatastrophic(inv, req.Cwd); r != nil {
+	invs := req.invocations()
+	scope := newRmScope(req, invs)
+	for _, inv := range invs {
+		if r := rmCatastrophic(inv, scope); r != nil {
 			return r
 		}
 	}
 	return nil
 }
 
-func rmCatastrophic(inv invocation, cwd string) *Result {
+func rmCatastrophic(inv invocation, scope *rmScope) *Result {
 	if len(inv) == 0 {
 		return nil
 	}
-	if !couldBeName(inv[0], "rm") && !resolvesToRm(inv[0].Value, cwd) {
+	if !couldBeName(inv[0], "rm") && !scope.isRmName(inv[0]) && !scope.resolvesToRm(inv[0].Value) {
 		return nil
 	}
 	deny := func(arg, reason string) *Result {
@@ -459,7 +499,7 @@ func rmCatastrophic(inv invocation, cwd string) *Result {
 		if !w.Literal {
 			continue
 		}
-		if r := rmProtectedLiteral(w, cwd, deny); r != nil {
+		if r := rmProtectedLiteral(w, scope, deny); r != nil {
 			target = r
 			break
 		}
@@ -499,7 +539,7 @@ func rmCatastrophic(inv invocation, cwd string) *Result {
 
 // rmProtectedLiteral returns a denial when the literal word w names a
 // protected path.
-func rmProtectedLiteral(w shell.Word, cwd string, deny func(arg, reason string) *Result) *Result {
+func rmProtectedLiteral(w shell.Word, scope *rmScope, deny func(arg, reason string) *Result) *Result {
 	arg := w.Value
 	if arg == "" || arg[0] == '-' {
 		return nil
@@ -520,31 +560,46 @@ func rmProtectedLiteral(w shell.Word, cwd string, deny func(arg, reason string) 
 	if isOnlyParents(cleaned) {
 		return deny(arg, "ancestor of the working directory")
 	}
-	// The working directory or an ancestor of it, by any path.
-	for _, dir := range workingDirs(cwd) {
-		target := cleaned
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
-		}
-		if isAncestorOf(target, dir) {
-			return deny(arg, "working directory or ancestor")
-		}
-	}
 	if arg == "~" || strings.HasPrefix(arg, "~/") {
 		return deny(arg, "")
 	}
-	// Blacklisted system paths (after cleaning, so /usr/ matches
-	// /usr and /usr/share matches /usr).
-	if isCatastrophicPath(cleaned) {
-		return deny(arg, "system path")
+	if filepath.IsAbs(cleaned) {
+		// The working directory or an ancestor of it, by any path.
+		for _, dir := range scope.reqDirs {
+			if isAncestorOf(cleaned, dir) {
+				return deny(arg, "working directory or ancestor")
+			}
+		}
+		// Blacklisted system paths (after cleaning, so /usr/ matches
+		// /usr and /usr/share matches /usr).
+		if isCatastrophicPath(cleaned) {
+			return deny(arg, "system path")
+		}
+	} else {
+		if scope.unknownDir {
+			return deny(arg, "path relative to a directory doit cannot know (after a cd)")
+		}
+		for _, dir := range scope.dirs {
+			target := filepath.Join(dir, cleaned)
+			for _, wd := range scope.reqDirs {
+				if isAncestorOf(target, wd) {
+					return deny(arg, "working directory or ancestor")
+				}
+			}
+			if isProtectedResolved(target) {
+				return deny(arg, "system path")
+			}
+		}
 	}
 	// rm removes the symlink itself when it is the whole operand. A slash
 	// after it, or another component, removes the target instead. The
 	// target is judged by the same rule as a path written out literally.
-	if resolved, ok := followedPath(arg, cwd); ok {
-		asWord := shell.Word{Value: resolved, Literal: true, Prefix: resolved}
-		if r := rmProtectedLiteral(asWord, cwd, deny); r != nil {
-			return r
+	for _, dir := range scope.followDirs(arg) {
+		if resolved, ok := followedPath(arg, dir); ok {
+			asWord := shell.Word{Value: resolved, Literal: true, Prefix: resolved}
+			if r := rmProtectedLiteral(asWord, scope, deny); r != nil {
+				return r
+			}
 		}
 	}
 	return nil
