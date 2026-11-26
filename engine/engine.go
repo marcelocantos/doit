@@ -29,6 +29,7 @@ import (
 	"github.com/marcelocantos/doit/internal/llm"
 	"github.com/marcelocantos/doit/internal/policy"
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/shell"
 	doitstar "github.com/marcelocantos/doit/internal/starlark"
 )
 
@@ -448,6 +449,12 @@ type scriptGateOutcome struct {
 	Argv       []string               // runs exactly the hashed bytes, with the script path as $0
 	Approval   *ScriptApprovalRequest // non-nil when Applicable && !Approved
 	Err        error                  // set when detection or hashing failed
+	// ArgBlock is set when an approved script's arguments are not an
+	// allow. A permanent L1 deny of a suffix, a nested script the gate
+	// refuses, or an argument script that has not been approved. The
+	// outer approval does not override it, just as a human token does
+	// not override a non-bypassable deny (see evaluatePolicy).
+	ArgBlock *EvalResult
 }
 
 // runScriptGate inspects req and returns the outcome of the
@@ -489,6 +496,10 @@ func (e *Engine) runScriptGate(req Request) scriptGateOutcome {
 			Invocation: inv,
 			Hash:       hash,
 			Argv:       argv,
+			// A wrapper that runs "$@", shifts, execs, or nests another
+			// script runs these words. Judge them before the approval
+			// becomes an allow.
+			ArgBlock: e.scriptArgBlock(inv, req.Cwd),
 		}
 	}
 
@@ -514,6 +525,205 @@ func scriptGateDenyReason(outcome scriptGateOutcome) string {
 	return fmt.Sprintf("script-hash gate: %v", outcome.Err)
 }
 
+// maxScriptArgDepth bounds how far an argument command may nest script
+// invocations. Past it the gate denies: the walk has to end, and a chain
+// this deep is not a command that can be finished judging.
+const maxScriptArgDepth = 32
+
+// scriptArgBlock reports why an approved script's arguments are not an
+// allow, or nil when they are. The body is not read. Every suffix of the
+// argument list is a candidate command: shift drops a prefix, exec's "--"
+// is not the command, and a nested "bash file args" is the script gate's
+// own question again. An argument that is not valid shell is a filename,
+// not a command, and is left alone.
+func (e *Engine) scriptArgBlock(inv *script.Invocation, cwd string) *EvalResult {
+	if inv == nil {
+		return nil
+	}
+	return e.judgeArgSuffixes(inv.Args, cwd, 0)
+}
+
+func (e *Engine) judgeArgSuffixes(args []string, cwd string, depth int) *EvalResult {
+	if depth > maxScriptArgDepth {
+		return scriptArgDeny("script-hash-error", "script-hash gate: argument command nests scripts too deeply to judge")
+	}
+	for i := range args {
+		if ev := e.argumentCommand(args[i:], cwd, depth); ev != nil {
+			return ev
+		}
+	}
+	for _, arg := range args {
+		if ev := e.argumentText(arg, cwd); ev != nil {
+			return ev
+		}
+	}
+	return nil
+}
+
+// argumentCommand judges one candidate command: the words the shell
+// would pass, then the script gate if those words are a script
+// invocation. A path that is not a script file is an argument. An
+// interpreter invocation the gate cannot accept (bash -c, a missing
+// script, an option the gate does not run) is the gate's refusal.
+func (e *Engine) argumentCommand(args []string, cwd string, depth int) *EvalResult {
+	if len(args) == 0 {
+		return nil
+	}
+	cmd := quoteWords(args)
+	if p := e.permanentDeny(cmd, cwd); p != nil {
+		return permanentEval(p)
+	}
+	inv, err := script.Detect(cmd, cwd)
+	if err != nil {
+		if shellArgBase(args[0]) {
+			return scriptArgDeny("script-hash-error", scriptGateDenyReason(scriptGateOutcome{Err: err}))
+		}
+		return nil
+	}
+	if inv == nil {
+		return e.sourcedScript(args, cwd, depth)
+	}
+	return e.nestedScript(inv, cwd, depth)
+}
+
+// sourcedScript re-applies the gate when the candidate command is "."
+// or source. The file is the next word; the words after it are the
+// positional parameters the shell sets. A name that is not a script
+// file is an ordinary argument.
+func (e *Engine) sourcedScript(args []string, cwd string, depth int) *EvalResult {
+	if len(args) < 2 || (args[0] != "." && args[0] != "source") {
+		return nil
+	}
+	file := args[1]
+	if file == "" || strings.HasPrefix(file, "-") {
+		return nil
+	}
+	if !strings.HasPrefix(file, "/") && !strings.HasPrefix(file, "./") && !strings.HasPrefix(file, "../") {
+		file = "./" + file
+	}
+	return e.argumentCommand(append([]string{file}, args[2:]...), cwd, depth+1)
+}
+
+// nestedScript is the script gate applied to a script invocation found
+// in an argument command. An unapproved script is the same pending
+// result a direct run would be. An approved one's arguments are judged
+// again, including each suffix.
+func (e *Engine) nestedScript(inv *script.Invocation, cwd string, depth int) *EvalResult {
+	body, _, err := script.Read(inv.ResolvedPath)
+	if err != nil {
+		return scriptArgDeny("script-hash-error", scriptGateDenyReason(scriptGateOutcome{Err: err}))
+	}
+	hash := script.ApprovalKey(inv.InterpreterPath, body)
+	if _, err := inv.Command(body); err != nil {
+		return scriptArgDeny("script-hash-error", scriptGateDenyReason(scriptGateOutcome{Err: err}))
+	}
+	existing, err := e.scriptStore.Lookup(hash)
+	if err != nil {
+		return scriptArgDeny("script-hash-error", scriptGateDenyReason(scriptGateOutcome{Err: err}))
+	}
+	if existing == nil {
+		return &EvalResult{
+			Decision:   "escalate",
+			Level:      0,
+			Reason:     "unapproved script content — requires user review",
+			RuleID:     "script-hash-pending",
+			Bypassable: true,
+			ScriptApproval: &ScriptApprovalRequest{
+				Interpreter:     inv.Interpreter,
+				InterpreterPath: inv.InterpreterPath,
+				Path:            inv.ResolvedPath,
+				ContentHash:     hash,
+				ContentPreview:  script.PreviewBytes(body),
+				SizeBytes:       int64(len(body)),
+				Args:            inv.Args,
+			},
+		}
+	}
+	return e.judgeArgSuffixes(inv.Args, cwd, depth+1)
+}
+
+// argumentText judges one argument that contains a blank as command
+// text (eval of "$1", or the word as written). Text that is not valid
+// shell is left alone. A deny that exists only because a word is not
+// known until the shell runs is not applied here: that is 🎯T69's
+// class, which the owner has not accepted, and on one argument's text
+// it refuses ordinary sentences ("$1 == 2", "$VERSION released"). A
+// deny of the literal words still stands.
+func (e *Engine) argumentText(arg, cwd string) *EvalResult {
+	if !strings.ContainsAny(arg, " \t\n") {
+		return nil
+	}
+	if _, err := shell.Parse(arg); err != nil {
+		return nil
+	}
+	p := e.permanentDeny(arg, cwd)
+	if p == nil || unknownWordDenial(p) {
+		return nil
+	}
+	return permanentEval(p)
+}
+
+// unknownWordDenial reports a permanent deny whose reason is that a
+// word's value is not known until the shell runs (denyUnknown in the
+// rm rule, including the wildcard it uses for an alias or PS4).
+func unknownWordDenial(p *policy.Result) bool {
+	return strings.Contains(p.Reason, "not known until the shell runs")
+}
+
+func shellArgBase(name string) bool {
+	switch filepath.Base(name) {
+	case "bash", "sh", "zsh":
+		return true
+	default:
+		return false
+	}
+}
+
+func scriptArgDeny(rule, reason string) *EvalResult {
+	return &EvalResult{Decision: "deny", Reason: reason, RuleID: rule}
+}
+
+// permanentDeny is the question evaluatePolicy asks under a human token:
+// bypassable rules yield, a non-bypassable deny does not.
+func (e *Engine) permanentDeny(command, cwd string) *policy.Result {
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	e.l1Mu.RLock()
+	l1 := e.policyL1
+	e.l1Mu.RUnlock()
+	if l1 == nil {
+		return nil
+	}
+	res := l1.Evaluate(&policy.Request{Command: command, Cwd: cwd, Retry: true})
+	if res != nil && res.Decision == policy.Deny && !res.Bypassable {
+		return res
+	}
+	return nil
+}
+
+func permanentEval(res *policy.Result) *EvalResult {
+	if res == nil {
+		return nil
+	}
+	return &EvalResult{
+		Decision:   res.Decision.String(),
+		Level:      res.Level,
+		Reason:     res.Reason,
+		RuleID:     res.RuleID,
+		Bypassable: res.Bypassable,
+	}
+}
+
+// quoteWords renders args as one shell command whose words are args.
+func quoteWords(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		parts[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+	}
+	return strings.Join(parts, " ")
+}
+
 // Evaluate runs the policy chain without executing the command.
 // Returns the policy decision. Segment/tier analysis is a detail of the
 // individual policy layers and is not surfaced at this level.
@@ -530,6 +740,9 @@ func (e *Engine) Evaluate(ctx context.Context, req Request) *EvalResult {
 			}
 		}
 		if sg.Approved {
+			if sg.ArgBlock != nil {
+				return sg.ArgBlock
+			}
 			return &EvalResult{
 				Decision: "allow",
 				Level:    0,
@@ -605,6 +818,38 @@ func (e *Engine) handleScriptGate(ctx context.Context, req Request, stdout, stde
 			PolicyDecision: "escalate",
 			PolicyReason:   reason,
 			PolicyRuleID:   "script-hash-pending",
+		}, true
+	}
+
+	// The approval covers these bytes with any arguments. It does not
+	// cover a block on the command those arguments are, and nothing
+	// is started.
+	if ev := sg.ArgBlock; ev != nil {
+		reason := ev.Reason
+		hash, path := "", ""
+		if sg.Invocation != nil {
+			hash, path = sg.Hash, sg.Invocation.ResolvedPath
+		}
+		if ev.ScriptApproval != nil {
+			hash, path = ev.ScriptApproval.ContentHash, ev.ScriptApproval.Path
+		}
+		if err := e.logScriptEvent(req, ev.Decision, ev.RuleID, hash, path, reason, 1); err != nil {
+			reason += "; " + err.Error()
+		}
+		msg := reason
+		if ev.Decision == "escalate" {
+			msg = "policy: " + reason
+		}
+		if stderr != nil {
+			fmt.Fprintf(stderr, "doit: %s\n", msg)
+		}
+		return &Result{
+			ExitCode:       1,
+			Stderr:         fmt.Sprintf("doit: %s", msg),
+			PolicyLevel:    ev.Level,
+			PolicyDecision: ev.Decision,
+			PolicyReason:   reason,
+			PolicyRuleID:   ev.RuleID,
 		}, true
 	}
 

@@ -59,6 +59,38 @@ func TestDetectRefusesUnsupportedInterpreterOptions(t *testing.T) {
 	}
 }
 
+// -l and -k change what the interpreter does and take no argument, so
+// the old check accepted them and one approval of the bytes covered
+// them. Only -e -u -x -v -n are flags that do not.
+func TestDetectAllowsOnlyErrexitNounsetTraceVerboseNoexec(t *testing.T) {
+	dir := t.TempDir()
+	writeScript(t, dir, "run.sh", "echo hi\n", 0o644)
+	for _, command := range []string{
+		"bash -l run.sh",
+		"bash -k run.sh",
+		"bash -a run.sh",
+		"bash -el run.sh",
+		"zsh -f run.sh",
+		"zsh -y run.sh",
+		"sh -h run.sh",
+	} {
+		if inv, err := Detect(command, dir); err == nil {
+			t.Errorf("%s: accepted as %+v", command, inv)
+		}
+	}
+	for _, command := range []string{
+		"bash -x run.sh",
+		"bash -eux run.sh",
+		"bash -e -u -x -v -n run.sh",
+		"sh -vn run.sh",
+	} {
+		inv, err := Detect(command, dir)
+		if err != nil || inv == nil {
+			t.Errorf("%s: %v", command, err)
+		}
+	}
+}
+
 func TestShebangForms(t *testing.T) {
 	for _, tc := range []struct {
 		line    string
@@ -68,7 +100,8 @@ func TestShebangForms(t *testing.T) {
 	}{
 		{"#!/bin/bash", []string{"/bin/bash"}, true, false},
 		{"#!/bin/sh -eu", []string{"/bin/sh", "-eu"}, true, false},
-		{"#! /bin/zsh -f", []string{"/bin/zsh", "-f"}, true, false},
+		{"#! /bin/zsh -f", nil, true, true},
+		{"#!/bin/sh -euxvn", []string{"/bin/sh", "-euxvn"}, true, false},
 		{"#!/usr/bin/env sh", []string{"/usr/bin/env", "sh"}, true, false},
 		{"#!/usr/bin/env -S bash -e", nil, true, true},
 		{"#!/usr/bin/env bash -e", nil, true, true},

@@ -70,19 +70,20 @@ func isShell(name string) bool {
 }
 
 // checkOption accepts an interpreter option cluster such as -x or -eu.
-// Options that take an argument or change where commands are read from
-// (-c, -s, -i, -o, -O), long options and lone dashes are refused: with
-// them the token after the options is not the script, or the script is
-// not run as written.
+// Only -e -u -x -v -n: they take no argument and do not change which
+// program runs or where its commands are read from. Any other flag
+// (-l, -k, -c, -o, long options, a lone dash) is refused. The approval
+// is of the script bytes under one interpreter, so a flag the gate
+// accepted would otherwise be covered by that approval.
 func checkOption(opt string) error {
 	if len(opt) >= 2 && opt[0] == '-' && opt[1] != '-' && strings.ContainsRune(opt[1:], 'c') {
 		return fmt.Errorf("interpreter option %q runs inline code, not a script file. doit already runs every command with sh -c, so send the inner command itself as the command (policy then checks it like any other); for syntax sh lacks, put the code in a script file and have its content approved", opt)
 	}
-	if len(opt) < 2 || opt[0] != '-' {
+	if len(opt) < 2 || opt[0] != '-' || opt[1] == '-' {
 		return fmt.Errorf("unsupported interpreter option %q", opt)
 	}
 	for _, c := range opt[1:] {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') || strings.ContainsRune("isoO", c) {
+		if !strings.ContainsRune("euxvn", c) {
 			return fmt.Errorf("unsupported interpreter option %q", opt)
 		}
 	}
