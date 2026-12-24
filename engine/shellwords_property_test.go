@@ -50,6 +50,10 @@ import (
 // execs; it is not the system sudo. Builtins (eval, command, exec, true,
 // printf) stay builtins. No generated command names a program by path.
 //
+// The real shell runs only under sandbox-exec (see containment). Where
+// there is none, CI included, the property runs on the traces recorded
+// for the default seed (shellwords_replay_test.go) and starts nothing.
+//
 // Seeded and reproducible: DOIT_PROPERTY_SEED (default below) and
 // DOIT_PROPERTY_N (cases, default 400).
 
@@ -101,6 +105,10 @@ type shellGen struct {
 	r        *rand.Rand
 	funcs    int      // functions defined so far; each gets a new name
 	heredocs []string // bodies pending for the next top-level newline
+}
+
+func newShellGen(seed int) *shellGen {
+	return &shellGen{r: rand.New(rand.NewPCG(uint64(seed), 0))}
 }
 
 func (g *shellGen) pick(xs ...string) string { return xs[g.r.IntN(len(xs))] }
@@ -317,19 +325,9 @@ func newTracer(t *testing.T) *tracer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	tr := &tracer{
-		sh:   sh,
-		bin:  filepath.Join(root, "bin"),
-		home: filepath.Join(root, "home"),
-		work: filepath.Join(root, "work"),
-		log:  filepath.Join(root, "trace.jsonl"),
-	}
-	for _, d := range []string{tr.bin, tr.home, tr.work, filepath.Join(tr.work, "sub")} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	tr := newTraceDirs(t)
+	tr.sh = sh
+	root := filepath.Dir(tr.work)
 	tr.contain = containment(t, root, self)
 	for _, n := range recordedNames {
 		if err := os.Symlink(self, filepath.Join(tr.bin, n)); err != nil {
@@ -361,6 +359,25 @@ exec "$@"
 			t.Fatal(err)
 		}
 	}
+	return tr
+}
+
+// newTraceDirs makes the directories and files the generated commands
+// see. It starts nothing: the policy reads them too.
+func newTraceDirs(t *testing.T) *tracer {
+	t.Helper()
+	root := t.TempDir()
+	tr := &tracer{
+		bin:  filepath.Join(root, "bin"),
+		home: filepath.Join(root, "home"),
+		work: filepath.Join(root, "work"),
+		log:  filepath.Join(root, "trace.jsonl"),
+	}
+	for _, d := range []string{tr.bin, tr.home, tr.work, filepath.Join(tr.work, "sub")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// A file named -rf makes globs produce an option.
 	for _, f := range []string{"notes.txt", "a.txt", "-rf"} {
 		if err := os.WriteFile(filepath.Join(tr.work, f), []byte("x\n"), 0o600); err != nil {
@@ -377,23 +394,14 @@ const sandboxExec = "/usr/bin/sandbox-exec"
 // targets, this test binary and root's own scripts. No rm, find or git
 // of the machine's can start, whatever PATH or the command says.
 //
-// Only macOS has this here. Elsewhere the trace runs on a disposable CI
-// machine or not at all.
+// Without it there is no real shell, on a CI runner as anywhere else.
+// The property still runs there, on recorded traces (see replay).
 func containment(t *testing.T, root, self string) []string {
 	t.Helper()
-	if runtime.GOOS != "darwin" {
-		if os.Getenv("GITHUB_ACTIONS") != "true" {
-			t.Skip("no sandbox on this system; this test runs real shell commands only under one, or on a disposable CI runner")
-		}
-		return nil
+	if !haveSandbox() {
+		t.Skip("no sandbox-exec; a real shell runs these commands only under one")
 	}
-	resolved := func(p string) string {
-		r, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strconv.Quote(r)
-	}
+	resolved := func(p string) string { return strconv.Quote(physical(t, p)) }
 	profile := "(version 1)(allow default)(deny network*)" +
 		"(deny file-write*)(allow file-write* (literal \"/dev/null\") (subpath " + resolved(root) + "))" +
 		"(deny process-exec*)(allow process-exec* (literal \"/bin/sh\") (literal \"/bin/bash\")" +
@@ -402,12 +410,23 @@ func containment(t *testing.T, root, self string) []string {
 	return []string{sandboxExec, "-p", profile}
 }
 
+func haveSandbox() bool {
+	_, err := os.Stat(sandboxExec)
+	return runtime.GOOS == "darwin" && err == nil
+}
+
+func physical(t *testing.T, path string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 // The containment holds with PATH out of the picture: a program of the
 // machine's does not start, and nothing outside the trace is written.
 func TestShellTracerIsContained(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("sandbox-exec is macOS")
-	}
 	tr := newTracer(t)
 	outside := filepath.Join(t.TempDir(), "outside")
 	if got := tr.trace(t, "/usr/bin/true && rm started; echo x > "+outside); len(got) != 0 {
@@ -626,22 +645,21 @@ func TestVerdictNeverMorePermissiveWithProjectSafeCommands(t *testing.T) {
 
 func runShellWordsProperty(t *testing.T, projectRoot string) {
 	seed := propertyInt(t, "DOIT_PROPERTY_SEED", defaultPropertySeed)
-	n := propertyInt(t, "DOIT_PROPERTY_N", 400)
-	tr := newTracer(t)
+	n := propertyInt(t, "DOIT_PROPERTY_N", defaultPropertyN)
+	words := newShellWords(t, seed, n)
+	tr := words.dirs
 	eng := newPropertyEngine(t, projectRoot)
-	g := &shellGen{r: rand.New(rand.NewPCG(uint64(seed), 0))}
+	g := newShellGen(seed)
 	ctx := context.Background()
 
 	var checked, skipped, traced int
 	for i := range n {
 		g.heredocs = nil
 		cmd := g.script(0)
-		if !tr.syntaxOK(cmd) {
+		runs, valid := words.of(t, i, cmd)
+		if !valid {
 			skipped++
 			continue
-		}
-		if namesARealProgram.MatchString(cmd) {
-			t.Fatalf("case %d (seed %d): the grammar named a real program by path, which the tracer would run: %q", i, seed, cmd)
 		}
 		checked++
 		req := Request{Command: cmd, Cwd: tr.work}
@@ -649,7 +667,6 @@ func runShellWordsProperty(t *testing.T, projectRoot string) {
 		if got.RuleID == "deny-unreadable" {
 			t.Errorf("case %d (seed %d): sh reads %q but doit cannot: %s", i, seed, cmd, got.Reason)
 		}
-		runs := tr.trace(t, cmd)
 		traced += len(runs)
 		permanent := ""
 		for _, run := range runs {
@@ -683,6 +700,7 @@ func runShellWordsProperty(t *testing.T, projectRoot string) {
 	if traced == 0 {
 		t.Fatal("the tracer recorded nothing")
 	}
+	words.finish(t)
 }
 
 // A job backgrounded inside a subshell is still running when sh exits.
