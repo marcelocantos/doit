@@ -3,6 +3,9 @@ LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
 MAKEFLAGS += -j$(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
+# The parent directory holds a go.work that does not list this module.
+export GOWORK := off
+
 .PHONY: all build test vet clean install smoke bullseye
 
 all: build
@@ -32,9 +35,9 @@ smoke: build
 # violation to the convergence recommendation.
 bullseye:
 	@set -e; \
-	go vet ./... && echo "✓ vet"; \
-	go test ./... >/dev/null && echo "✓ tests"; \
-	go build ./... && echo "✓ build"; \
+	go vet ./...; echo "✓ vet"; \
+	out=$$(go test ./... 2>&1) || { printf '%s\n' "$$out"; echo "✗ tests"; exit 1; }; echo "✓ tests"; \
+	go build ./...; echo "✓ build"; \
 	if [ -z "$$(git status --porcelain)" ]; then \
 		echo "✓ clean"; \
 	else \
