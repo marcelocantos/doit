@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/policy"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // newTestEngineForDurations replaces the learned-duration store with
@@ -24,6 +25,7 @@ func newTestEngineForDurations(t *testing.T) *Engine {
 
 func TestEngine_LearnAndFlagAnomaly(t *testing.T) {
 	eng := newTestEngineForDurations(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo learned"))
 
 	// Generate successful executions of the same pattern. Each Execute
 	// appends an audit entry with a realistic duration.

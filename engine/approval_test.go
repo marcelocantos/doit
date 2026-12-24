@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/policy"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // 🎯T41: an L3 escalation must not hand the caller a token that approves
@@ -42,6 +43,8 @@ func TestEscalationCannotSelfApprove(t *testing.T) {
 
 func TestHumanApprovalIsBoundToScope(t *testing.T) {
 	eng := newTestEngine(t)
+	fake := testexec.New(t).Prints("approved", testexec.Sh("printf approved")...)
+	eng.runCommandFn = fake.Run
 	dir := t.TempDir()
 	req := Request{
 		Command:        "printf approved",
@@ -99,6 +102,8 @@ func TestApprovalRunsOnceUnderConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Approved = token
+	fake := testexec.New(t).Expect(testexec.Sh("printf x >> runs")...)
+	eng.runCommandFn = fake.Run
 	const callers = 16
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -110,12 +115,8 @@ func TestApprovalRunsOnceUnderConcurrency(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	runs, err := os.ReadFile(filepath.Join(dir, "runs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(runs) != "x" {
-		t.Fatalf("one approval ran %d times", len(runs))
+	if n := len(fake.Calls()); n != 1 {
+		t.Fatalf("one approval ran %d times", n)
 	}
 }
 
@@ -179,7 +180,7 @@ tests = [
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +208,7 @@ tests = [
 func TestEvaluatePreservesApprovalForExecute(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		eng := newTestEngineWithL3(t)
+		eng.runCommandFn = testexec.New(t).Prints("approved", testexec.Sh("printf approved")...).Run
 		req := Request{Command: "printf approved", Cwd: t.TempDir()}
 		req.Approved = approveForTest(t, eng, req)
 		for range 2 {
@@ -233,6 +235,7 @@ func TestEvaluatePreservesApprovalForExecute(t *testing.T) {
 // nor spend the token.
 func TestEvaluateMismatchDoesNotSpendApproval(t *testing.T) {
 	eng := newTestEngine(t)
+	eng.runCommandFn = testexec.New(t).Expect(testexec.Sh("printf approved")...).Run
 	req := Request{Command: "printf approved", Cwd: t.TempDir()}
 	token := approveForTest(t, eng, req)
 	other := Request{Command: "printf other", Cwd: req.Cwd, Approved: token}
@@ -249,6 +252,7 @@ func TestEvaluateMismatchDoesNotSpendApproval(t *testing.T) {
 // the execution it approves.
 func TestValidateApprovalThenExecute(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.New(t).Prints("approved", testexec.Sh("printf approved")...).Run
 	req := Request{Command: "printf approved", Cwd: t.TempDir()}
 	token := approveForTest(t, eng, req)
 	for range 2 {

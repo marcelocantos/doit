@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/doit/internal/policy"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 func TestNew_DefaultConfig(t *testing.T) {
@@ -80,6 +81,7 @@ func TestEvaluate_DangerousCommand(t *testing.T) {
 
 func TestExecute_SimpleCommand(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("cat"))
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "cat",
@@ -93,6 +95,7 @@ func TestExecute_SimpleCommand(t *testing.T) {
 
 func TestExecute_ShellExec(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("cat hello.txt"))
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("shell exec works\n"), 0644)
 
@@ -110,6 +113,7 @@ func TestExecute_ShellExec(t *testing.T) {
 
 func TestExecute_ShellExec_Pipeline(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("cat data.txt | grep beta"))
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "data.txt"), []byte("alpha\nbeta\ngamma\n"), 0644)
 
@@ -128,6 +132,7 @@ func TestExecute_ShellExec_Pipeline(t *testing.T) {
 
 func TestExecute_ShellExec_ExitCode(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("exit 42"))
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "exit 42",
@@ -139,6 +144,7 @@ func TestExecute_ShellExec_ExitCode(t *testing.T) {
 
 func TestExecute_ShellExec_Env(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo $DOIT_TEST_VAR"))
 
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo $DOIT_TEST_VAR",
@@ -154,6 +160,7 @@ func TestExecute_ShellExec_Env(t *testing.T) {
 
 func TestExecute_ArgsOnlyRequest(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("cat"))
 
 	// Args-only callers still supply a command through the shell.
 	result := eng.Execute(context.Background(), Request{
@@ -219,6 +226,7 @@ func TestExecuteEscalationDoesNotIssueApproval(t *testing.T) {
 
 func TestEvaluatePreservesHumanApproval(t *testing.T) {
 	eng := newTestEngine(t)
+	eng.runCommandFn = testexec.New(t).Prints("approved", testexec.Sh("printf approved")...).Run
 	req := Request{Command: "printf approved", Cwd: t.TempDir()}
 	token, err := eng.IssueHumanApproval(req)
 	if err != nil {
@@ -239,6 +247,7 @@ func TestEvaluatePreservesHumanApproval(t *testing.T) {
 
 func TestValidateApprovalPreservesHumanApproval(t *testing.T) {
 	eng := newTestEngine(t)
+	eng.runCommandFn = testexec.New(t).Prints("approved", testexec.Sh("printf approved")...).Run
 	req := Request{Args: []string{"printf", "approved"}, Cwd: t.TempDir()}
 	token, err := eng.IssueHumanApproval(req)
 	if err != nil {
@@ -280,6 +289,8 @@ func TestPolicyStatus(t *testing.T) {
 
 func TestExecuteStreaming(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("cat"))
 
 	var stdout, stderr strings.Builder
 	result := eng.ExecuteStreaming(context.Background(), Request{
@@ -738,7 +749,8 @@ func newTestEngineInRoot(t *testing.T, root string) *Engine {
 			"policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n",
 	), 0600)
 
-	eng, err := New(Options{ConfigPath: cfgPath, ProjectRoot: root})
+	// Refuses, and fails the test on, any command not expected.
+	eng, err := New(Options{ConfigPath: cfgPath, ProjectRoot: root, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatalf("newTestEngine: %v", err)
 	}

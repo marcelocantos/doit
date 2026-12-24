@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/marcelocantos/doit/internal/audit"
 	"github.com/marcelocantos/doit/internal/policy"
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // newEngineOnAuditLog builds an engine whose audit log is at auditPath,
@@ -28,7 +30,7 @@ func newEngineOnAuditLog(t *testing.T, auditPath, auditExtra string) *Engine {
 	), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatalf("an unusable audit log stopped the engine from being built: %v", err)
 	}
@@ -83,9 +85,11 @@ func TestUnusableAuditLogRefusesBeforeRunning(t *testing.T) {
 			if err := os.Rename(auditPath, auditPath+".bad"); err != nil {
 				t.Fatal(err)
 			}
+			fake := testexec.New(t).Expect(testexec.Sh(touchCommand(marker))...)
+			eng.runCommandFn = fake.Run
 			res = eng.Execute(context.Background(), Request{Command: touchCommand(marker), Cwd: t.TempDir()})
-			if _, err := os.Stat(marker); err != nil || res.ExitCode != 0 {
-				t.Fatalf("after repair: exit=%d stderr=%q marker=%v", res.ExitCode, res.Stderr, err)
+			if len(fake.Calls()) != 1 || res.ExitCode != 0 {
+				t.Fatalf("after repair: exit=%d stderr=%q starts=%q", res.ExitCode, res.Stderr, fake.Calls())
 			}
 			if entries := auditEntries(t, auditPath); len(entries) != 1 || entries[0].Pipeline != touchCommand(marker) {
 				t.Fatalf("after repair the command was not recorded: %+v", entries)
@@ -99,6 +103,7 @@ func TestUnusableAuditLogRefusesBeforeRunning(t *testing.T) {
 func TestTamperedAuditLogRefusesBeforeRunning(t *testing.T) {
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	eng := newEngineOnAuditLog(t, auditPath, "")
+	eng.runCommandFn = testexec.New(t).Expect(testexec.Sh("printf first")...).Run
 	if res := eng.Execute(context.Background(), Request{Command: "printf first", Cwd: t.TempDir()}); res.ExitCode != 0 {
 		t.Fatalf("fixture: %+v", res)
 	}
@@ -107,6 +112,8 @@ func TestTamperedAuditLogRefusesBeforeRunning(t *testing.T) {
 	}
 
 	marker := filepath.Join(t.TempDir(), "marker")
+	// From here nothing may start.
+	eng.runCommandFn = testexec.New(t).Run
 	assertNotRun(t, eng.Execute(context.Background(), Request{Command: touchCommand(marker), Cwd: t.TempDir()}), marker)
 
 	dir := t.TempDir()
@@ -139,6 +146,7 @@ func TestTornAuditTailDoesNotStopAuditing(t *testing.T) {
 	}
 
 	eng := newEngineOnAuditLog(t, auditPath, "")
+	eng.runCommandFn = testexec.New(t).Prints("after", testexec.Sh("printf after")...).Run
 	res := eng.Execute(context.Background(), Request{Command: "printf after", Cwd: t.TempDir()})
 	if res.ExitCode != 0 || res.Stdout != "after" {
 		t.Fatalf("command after a torn tail: %+v", res)
@@ -158,10 +166,15 @@ func TestTornAuditTailDoesNotStopAuditing(t *testing.T) {
 func TestRecordFailureAfterRunKeepsExitCode(t *testing.T) {
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	eng := newEngineOnAuditLog(t, auditPath, "")
+	move := "mv " + auditPath + " " + auditPath + ".moved"
+	eng.runCommandFn = testexec.New(t).
+		Expect(testexec.Sh("printf first")...).
+		Do(func(*exec.Cmd) error { return os.Rename(auditPath, auditPath+".moved") }, testexec.Sh(move)...).
+		Run
 	if res := eng.Execute(context.Background(), Request{Command: "printf first", Cwd: t.TempDir()}); res.ExitCode != 0 {
 		t.Fatalf("fixture: %+v", res)
 	}
-	res := eng.Execute(context.Background(), Request{Command: "mv " + auditPath + " " + auditPath + ".moved", Cwd: t.TempDir()})
+	res := eng.Execute(context.Background(), Request{Command: move, Cwd: t.TempDir()})
 	if res.ExitCode != 0 {
 		t.Fatalf("a command that succeeded reported exit %d: %q", res.ExitCode, res.Stderr)
 	}
@@ -185,6 +198,7 @@ func TestFullAuditLogRotates(t *testing.T) {
 		}
 	}
 	eng := newEngineOnAuditLog(t, auditPath, "  max_size_mb: 1\n")
+	eng.runCommandFn = testexec.New(t).Prints("ok", testexec.Sh("printf ok")...).Run
 	res := eng.Execute(context.Background(), Request{Command: "printf ok", Cwd: t.TempDir()})
 	if res.ExitCode != 0 || res.Stdout != "ok" || strings.Contains(res.Stderr, "audit") {
 		t.Fatalf("command on a full log: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)

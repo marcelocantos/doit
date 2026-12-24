@@ -5,7 +5,10 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/marcelocantos/doit/internal/audit"
 	"github.com/marcelocantos/doit/internal/cap"
 	"github.com/marcelocantos/doit/internal/policy"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // lastAuditEntry reads the final JSON line from the audit log at path.
@@ -39,7 +43,7 @@ func newTestEngineWithCapture(t *testing.T, auditExtra string) (*Engine, string)
 		auditExtra +
 		"policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n"
 	os.WriteFile(cfgPath, []byte(base), 0600)
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatalf("newTestEngineWithCapture: %v", err)
 	}
@@ -52,6 +56,7 @@ func newTestEngineWithCapture(t *testing.T, auditExtra string) (*Engine, string)
 func TestCapture_DefaultNoExcerptOnSuccess(t *testing.T) {
 	eng, auditPath := newTestEngineWithCapture(t, "")
 
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo hello"))
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo hello",
 	})
@@ -73,6 +78,7 @@ func TestCapture_DefaultNoExcerptOnSuccess(t *testing.T) {
 func TestCapture_FailedCommandProducesExcerpts(t *testing.T) {
 	eng, auditPath := newTestEngineWithCapture(t, "")
 
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo 'fail output' >&2; exit 1"))
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo 'fail output' >&2; exit 1",
 	})
@@ -93,6 +99,7 @@ func TestCapture_TruncationMarker(t *testing.T) {
 		"  capture_output: always\n  output_excerpt_bytes: 10\n")
 
 	// Generate output larger than 10 bytes (echo adds newline, so "123456789012" = 13 bytes).
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo '123456789012'"))
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo '123456789012'",
 	})
@@ -120,6 +127,7 @@ func TestCapture_AlwaysCapturesSuccess(t *testing.T) {
 	eng, auditPath := newTestEngineWithCapture(t,
 		"  capture_output: always\n")
 
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo hello_world"))
 	result := eng.Execute(context.Background(), Request{
 		Command: "echo hello_world",
 	})
@@ -140,6 +148,7 @@ func TestCapture_NeverCapturesNothing(t *testing.T) {
 		"  capture_output: never\n")
 
 	// Fail to confirm even failures produce no excerpts.
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo fail_output; exit 2"))
 	eng.Execute(context.Background(), Request{
 		Command: "echo fail_output; exit 2",
 	})
@@ -178,6 +187,12 @@ func TestCapture_RedactedCapability(t *testing.T) {
 	eng, auditPath := newTestEngineWithCapture(t,
 		"  capture_output: on_failure\n")
 	eng.reg.Register(&mockRedactCap{})
+	notFound := func(cmd *exec.Cmd) error {
+		fmt.Fprintln(cmd.Stdout, "secret output")
+		fmt.Fprintln(cmd.Stderr, "sh: mock-redact: not found")
+		return errors.New("exit status 127")
+	}
+	eng.runCommandFn = testexec.New(t).Do(notFound, testexec.Sh("mock-redact some-arg")...).Run
 
 	// Run a command that will fail; mock-redact is the first token so lookup
 	// will find it and return RedactOutput()=true. The shell will fail to find
@@ -202,6 +217,7 @@ func TestCapture_RedactedCapability(t *testing.T) {
 	eng2, auditPath2 := newTestEngineWithCapture(t,
 		"  capture_output: always\n")
 	eng2.reg.Register(&mockRedactCap{})
+	eng2.runCommandFn = testexec.New(t).Do(notFound, testexec.Sh("mock-redact some-arg")...).Run
 	eng2.Execute(context.Background(), Request{
 		Command: "mock-redact some-arg",
 	})

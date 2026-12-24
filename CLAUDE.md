@@ -15,6 +15,18 @@ make clean    # rm bin/ and generated files
 
 Never pass `-j` to make — the Makefile sets `MAKEFLAGS` internally.
 
+## Tests never run what they are testing
+
+A test that feeds commands to code that would run them (engine, guard,
+deny or safe list, cleanup) uses `testexec.New`, a fake that records,
+runs nothing and fails the test on an unexpected start. `testexec.Real`
+is only for tests about execution itself: a fixed list of harmless
+commands, compared word for word. Never give a real executor `/`,
+`$HOME` or `/Users/...`, even expecting a refusal: a broken check would
+run it. Under `go test` an engine with no `Options.RunCommand` panics
+rather than run anything, and `exec_ratchet_test.go` lists every test
+that can start a process.
+
 ## Architecture
 
 ```

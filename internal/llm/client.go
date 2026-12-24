@@ -5,10 +5,13 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -76,6 +79,9 @@ func (c *Client) Prompt(ctx context.Context, prompt string) (string, error) {
 
 	cmdFn := c.CommandFunc
 	if cmdFn == nil {
+		if testing.Testing() && !isTestFake("claude") {
+			return "", errors.New("LLM call refused: under go test the real claude is not started; set CommandFunc or put a fake claude on PATH")
+		}
 		cmdFn = exec.CommandContext
 	}
 	cmd := cmdFn(ctx, "claude", args...)
@@ -112,4 +118,22 @@ func filterEnv(env []string) []string {
 		filtered = append(filtered, e)
 	}
 	return filtered
+}
+
+// isTestFake reports whether name resolves on PATH to a program under
+// the temporary directory, which is where a test writes its stand-in.
+func isTestFake(name string) bool {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(real, tmp+string(filepath.Separator))
 }

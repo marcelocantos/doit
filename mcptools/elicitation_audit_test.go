@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/marcelocantos/doit/engine"
 	"github.com/marcelocantos/doit/internal/audit"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // mockServerElicitationHandler implements server.ElicitationHandler for testing.
@@ -62,7 +64,7 @@ func (h *mockServerElicitationHandler) Elicit(_ context.Context, req mcp.Elicita
 // newElicitationClient creates an in-process MCP client wired to a doit engine
 // that injects the given server.ElicitationHandler so tests can control Phase 1
 // and Phase 2 decisions. Returns the client and the audit log path.
-func newElicitationClient(t *testing.T, handler server.ElicitationHandler) (*mcpclient.Client, string) {
+func newElicitationClient(t *testing.T, handler server.ElicitationHandler, run testexec.Runner) (*mcpclient.Client, string) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -74,7 +76,7 @@ func newElicitationClient(t *testing.T, handler server.ElicitationHandler) (*mcp
 			"policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n",
 	), 0600)
 
-	eng, err := engine.New(engine.Options{ConfigPath: cfgPath})
+	eng, err := engine.New(engine.Options{ConfigPath: cfgPath, RunCommand: run})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
@@ -103,7 +105,7 @@ func newElicitationClient(t *testing.T, handler server.ElicitationHandler) (*mcp
 
 // newElicitationClientWithRules is like newElicitationClient but also configures
 // a starlark_rules_dir so rule-writing tests can persist a Starlark rule.
-func newElicitationClientWithRules(t *testing.T, handler server.ElicitationHandler) (*mcpclient.Client, string, string) {
+func newElicitationClientWithRules(t *testing.T, handler server.ElicitationHandler, run testexec.Runner) (*mcpclient.Client, string, string) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -117,7 +119,7 @@ func newElicitationClientWithRules(t *testing.T, handler server.ElicitationHandl
 			"  starlark_rules_dir: "+rulesDir+"\n",
 	), 0600)
 
-	eng, err := engine.New(engine.Options{ConfigPath: cfgPath})
+	eng, err := engine.New(engine.Options{ConfigPath: cfgPath, RunCommand: run})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
@@ -168,7 +170,7 @@ func findEntry(entries []audit.Entry, predicate func(audit.Entry) bool) *audit.E
 // one elicitation entry whose parent_seq points at the command's audit entry.
 func TestElicitation_AllowOnceExecutes(t *testing.T) {
 	handler := &mockServerElicitationHandler{phase1Decision: "allow_once"}
-	client, _ := newElicitationClient(t, handler)
+	client, _ := newElicitationClient(t, handler, testexec.New(t).Prints("approved-fixture", testexec.Sh("printf approved-fixture")...).Run)
 	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
@@ -189,7 +191,7 @@ func TestElicitation_AllowOnceExecutes(t *testing.T) {
 
 func TestElicitationAudit_AllowOnce(t *testing.T) {
 	handler := &mockServerElicitationHandler{phase1Decision: "allow_once"}
-	client, auditPath := newElicitationClient(t, handler)
+	client, auditPath := newElicitationClient(t, handler, testexec.New(t).Expect(testexec.Sh("git push")...).Run)
 	ctx := context.Background()
 
 	_, err := client.CallTool(ctx, mcp.CallToolRequest{
@@ -241,7 +243,7 @@ func TestElicitationAudit_AllowAlways_ProducesPhase1AndPhase2(t *testing.T) {
 		phase1Decision: "allow_always",
 		phase2Choice:   "", // decline promotion
 	}
-	client, auditPath := newElicitationClient(t, handler)
+	client, auditPath := newElicitationClient(t, handler, testexec.New(t).Expect(testexec.Sh("git push")...).Run)
 	ctx := context.Background()
 
 	_, err := client.CallTool(ctx, mcp.CallToolRequest{
@@ -296,7 +298,7 @@ func TestElicitationAudit_AllowAlways_ProducesPhase1AndPhase2(t *testing.T) {
 func TestElicitationAudit_ProposalAccepted(t *testing.T) {
 	// Discover the broad proposal description without a starlark_rules_dir configured.
 	// We need it to choose it via elicitation.
-	tmpEng, err := engine.New(engine.Options{ConfigPath: func() string {
+	tmpEng, err := engine.New(engine.Options{RunCommand: testexec.New(t).Run, ConfigPath: func() string {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "cfg.yaml")
 		os.WriteFile(p, []byte("policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n"), 0600)
@@ -324,7 +326,7 @@ func TestElicitationAudit_ProposalAccepted(t *testing.T) {
 		phase1Decision: "allow_always",
 		phase2Choice:   broadDesc,
 	}
-	client, auditPath, _ := newElicitationClientWithRules(t, handler)
+	client, auditPath, _ := newElicitationClientWithRules(t, handler, testexec.New(t).Expect(testexec.Sh("git push")...).Run)
 	ctx := context.Background()
 
 	_, err = client.CallTool(ctx, mcp.CallToolRequest{
@@ -365,7 +367,7 @@ func TestElicitationAudit_ProposalAccepted(t *testing.T) {
 // to the correct command entry sequence number.
 func TestElicitationAudit_ParentSeqLinking(t *testing.T) {
 	handler := &mockServerElicitationHandler{phase1Decision: "allow_once"}
-	client, auditPath := newElicitationClient(t, handler)
+	client, auditPath := newElicitationClient(t, handler, testexec.New(t).Expect(testexec.Sh("git push")...).Run)
 	ctx := context.Background()
 
 	// Run two commands that will be denied by L1 rules; only the second gets elicited.
@@ -411,7 +413,11 @@ func TestElicitationAudit_ParentSeqLinking(t *testing.T) {
 func TestElicitation_AuditFailureIsReported(t *testing.T) {
 	for _, decision := range []string{"allow_once", "deny"} {
 		t.Run(decision, func(t *testing.T) {
-			client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: decision})
+			fake := testexec.New(t)
+			if decision == "allow_once" {
+				fake.Expect(testexec.Sh("printf approved-fixture")...)
+			}
+			client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: decision}, fake.Run)
 			if err := os.RemoveAll(auditPath); err != nil {
 				t.Fatal(err)
 			}
@@ -444,11 +450,15 @@ func TestElicitation_AuditFailureIsReported(t *testing.T) {
 // reports its own exit code with a separate audit_error, so the agent
 // neither takes it for a failure (and runs it again) nor for a clean run.
 func TestExecuteReportsAuditErrorWithRealExitCode(t *testing.T) {
-	client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: "allow_once"})
+	// The stand-in for the command moves the log while it "runs".
+	fake := testexec.New(t)
+	client, auditPath := newElicitationClient(t, &mockServerElicitationHandler{phase1Decision: "allow_once"}, fake.Run)
+	move := "mv " + auditPath + " " + auditPath + ".moved"
+	fake.Do(func(*exec.Cmd) error { return os.Rename(auditPath, auditPath+".moved") }, testexec.Sh(move)...)
 	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
-			Arguments: map[string]any{"command": "mv " + auditPath + " " + auditPath + ".moved", "cwd": t.TempDir()},
+			Arguments: map[string]any{"command": move, "cwd": t.TempDir()},
 		},
 	})
 	if err != nil {

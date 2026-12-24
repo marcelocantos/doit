@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/marcelocantos/doit/internal/testexec"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -44,7 +45,7 @@ func TestScriptSwappedDuringApprovalIsNotRun(t *testing.T) {
 	client, _ := newElicitationClient(t, &swapThenApprove{
 		path:        path,
 		replacement: "#!/bin/sh\ntouch " + marker + "\nprintf swapped-body\n",
-	})
+	}, testexec.New(t).Run)
 	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",
@@ -83,7 +84,8 @@ func TestScriptApprovalShowsAndRecordsArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := &recordThenApprove{}
-	client, auditPath := newElicitationClient(t, handler)
+	run := testexec.Real(t, []string{"sh", "-c", "#!/bin/sh\n# " + dir + "\nprintf '[%s]' \"$@\"\n", "run.sh", "a b", "", "*.txt"})
+	client, auditPath := newElicitationClient(t, handler, run)
 	result, err := client.CallTool(context.Background(), mcp.CallToolRequest{
 		Params: mcp.CallToolParams{
 			Name:      "doit_execute",

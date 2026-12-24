@@ -1,0 +1,191 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package doit
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// realExecution lists every test function that can start a real process,
+// and why it may. A test that feeds commands to a guard, a deny or safe
+// list or the engine does not belong here: it takes internal/testexec's
+// Fake, which runs nothing. A new entry is for a test about execution
+// itself, runs a fixed list of harmless commands, and never hands a real
+// executor a path such as the root or a home directory.
+var realExecution = map[string]string{
+	"engine/engine_test.go:TestExecuteStreaming":                                   "cat of nothing",
+	"engine/hunt_c_test.go:TestHuntC11LearnedAllowNeverForces":                     "git fixtures only; the commands under test go to a fake",
+	"internal/audit/adversary_test.go:TestSeparateProcessesShareAndRotate":         "re-runs this test binary",
+	"internal/script/args_test.go:TestScriptArgsMatchShell":                        "printf of each argument, from a fixed table",
+	"internal/script/review_args_test.go:TestReviewArgumentEdges":                  "printf of each argument, from a fixed table",
+	"cmd/doit/main_test.go:TestServerUsesStartupDirectory":                         "re-runs this test binary as the server; dry runs only",
+	"engine/capture_test.go:TestCapture_AlwaysCapturesSuccess":                     "echo, output capture",
+	"engine/capture_test.go:TestCapture_DefaultNoExcerptOnSuccess":                 "echo, output capture",
+	"engine/capture_test.go:TestCapture_FailedCommandProducesExcerpts":             "echo and exit, output capture",
+	"engine/capture_test.go:TestCapture_NeverCapturesNothing":                      "echo and exit, output capture",
+	"engine/capture_test.go:TestCapture_TruncationMarker":                          "echo, output capture",
+	"engine/duration_test.go:TestEngine_LearnAndFlagAnomaly":                       "echo, real durations",
+	"engine/engine_test.go:TestExecute_ArgsOnlyRequest":                            "cat of nothing",
+	"engine/engine_test.go:TestExecute_ShellExec":                                  "cat of a fixture",
+	"engine/engine_test.go:TestExecute_ShellExec_Env":                              "echo, environment",
+	"engine/engine_test.go:TestExecute_ShellExec_ExitCode":                         "exit status",
+	"engine/engine_test.go:TestExecute_ShellExec_Pipeline":                         "cat and grep of a fixture",
+	"engine/engine_test.go:TestExecute_SimpleCommand":                              "cat of nothing",
+	"engine/hunt_c_test.go:divergedClone":                                          "git on repositories the test creates",
+	"engine/hunt_c_test.go:gitIn":                                                  "git on repositories the test creates",
+	"engine/script_exec_test.go:TestApprovedScriptReadsSiblingThroughDollarZero":   "$0 as a real shell sets it",
+	"engine/script_exec_test.go:TestDirectScriptKeepsShebangOptions":               "-e as a real shell applies it",
+	"engine/script_gate_test.go:TestScriptGate_ExecuteRunsApprovedScript":          "echo script",
+	"engine/script_interp_test.go:TestScriptGateResolvesOnlyRootOwnedInterpreters": "which shell really runs; echo scripts",
+	"engine/shellwords_property_test.go:syntaxOK":                                  "sh -n runs nothing",
+	"engine/shellwords_property_test.go:traceErr":                                  "contained by the operating system (see containment)",
+	"engine/timeout_test.go:TestTimeout_AppliesToScriptHashPath":                   "sleep, killed",
+	"engine/timeout_test.go:TestTimeout_AuditFlagsTimeout":                         "sleep, killed",
+	"engine/timeout_test.go:TestTimeout_AuditRecordsExpectedAndActual":             "echo, real duration",
+	"engine/timeout_test.go:TestTimeout_HappyPath":                                 "echo",
+	"engine/timeout_test.go:TestTimeout_KillsRunawayProcess":                       "sleep, killed",
+	"engine/timeout_test.go:TestTimeout_ZeroValueMeansNoTimeout":                   "echo",
+	"internal/audit/adversary_test.go:TestKilledWriterLeavesTornTail":              "re-runs this test binary",
+	"internal/audit/adversary_test.go:probeAppend":                                 "re-runs this test binary",
+	"internal/cap/builtin/builtin_test.go:TestRunExternalNonZeroExit":              "sh -c 'exit 42'",
+	"internal/cap/builtin/builtin_test.go:TestRunExternalSuccess":                  "echo",
+	"internal/cap/builtin/builtin_test.go:TestRunExternalWithCwd":                  "pwd",
+	"internal/cap/builtin/builtin_test.go:TestRunExternalWithEnv":                  "echo of a test variable",
+	"internal/llm/client_test.go:TestPromptArgsConstruction":                       "echo in place of claude",
+	"internal/llm/client_test.go:TestPromptEmptyResponse":                          "echo in place of claude",
+	"internal/llm/client_test.go:TestPromptError":                                  "false in place of claude",
+	"internal/llm/client_test.go:TestPromptSuccess":                                "echo in place of claude",
+	"internal/llm/client_test.go:TestPromptTimeout":                                "sleep in place of claude",
+	"internal/policy/store_concurrency_test.go:TestAppendEntriesAcrossProcesses":   "re-runs this test binary",
+	"internal/script/args_test.go:runThroughGate":                                  "printf of each argument, from a fixed table",
+	"internal/script/args_test.go:runThroughShell":                                 "printf of each argument, from a fixed table",
+	"internal/script/review_args_test.go:TestReviewShellExpandsUngatedDollar":      "printf of a test variable",
+	"internal/shell/shell_test.go:TestLiteralWordsMatchTheShell":                   "a shell function that prints its arguments",
+	"mcptools/script_swap_test.go:TestScriptApprovalShowsAndRecordsArguments":      "printf of each argument",
+}
+
+// execHelpers start whatever their caller passes, so a call to one counts
+// as starting a process.
+var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend"}
+
+// containedHelpers may be called freely: they cannot reach the machine.
+var containedHelpers = []string{"syntaxOK", "traceErr"}
+
+// processStarters are the standard library's ways to start a program.
+var processStarters = map[string][]string{
+	"os/exec": {"Command", "CommandContext", "Cmd"},
+	"os":      {"StartProcess"},
+	"syscall": {"Exec", "ForkExec", "StartProcess"},
+	"github.com/marcelocantos/doit/internal/testexec": {"Real"},
+}
+
+// The ratchet: the test functions that can reach a real executor are
+// exactly the ones listed. It reads source, so it holds for tests this
+// run skips or never compiles.
+func TestOnlyListedTestsReachARealExecutor(t *testing.T) {
+	found := map[string][]string{}
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != "." && strings.HasPrefix(d.Name(), ".") {
+			return fs.SkipDir
+		}
+		if !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		names := map[string]string{} // local name -> import path
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				return err
+			}
+			if _, ok := processStarters[p]; !ok {
+				continue
+			}
+			if imp.Name != nil {
+				t.Errorf("%s: import %s under its own name, so this ratchet can see it", path, p)
+			}
+			names[p[strings.LastIndex(p, "/")+1:]] = p
+		}
+		for _, decl := range file.Decls {
+			where := filepath.ToSlash(path) + ":"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				where += fn.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				use := ""
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					if x, ok := n.X.(*ast.Ident); ok && slices.Contains(processStarters[names[x.Name]], n.Sel.Name) {
+						// *exec.Cmd as a parameter type starts nothing.
+						if n.Sel.Name != "Cmd" {
+							use = x.Name + "." + n.Sel.Name
+						}
+					}
+				case *ast.CompositeLit:
+					if sel, ok := n.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Cmd" {
+						use = "exec.Cmd{}"
+					}
+				case *ast.CallExpr:
+					switch fun := n.Fun.(type) {
+					case *ast.Ident:
+						if slices.Contains(execHelpers, fun.Name) {
+							use = fun.Name
+						}
+					case *ast.SelectorExpr:
+						// cmd.Run() and friends, on a command from anywhere.
+						if len(n.Args) == 0 && slices.Contains([]string{"Run", "Output", "CombinedOutput"}, fun.Sel.Name) {
+							use = "." + fun.Sel.Name + "()"
+						}
+					}
+				case *ast.ParenExpr:
+					// (*exec.Cmd).Run, handed over as a runner.
+					if star, ok := n.X.(*ast.StarExpr); ok {
+						if sel, ok := star.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Cmd" {
+							use = "(*exec.Cmd)"
+						}
+					}
+				}
+				if use != "" {
+					found[where] = append(found[where], use)
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, where := range slices.Sorted(maps.Keys(found)) {
+		if realExecution[where] == "" {
+			t.Errorf("%s can reach a real executor (%s): use testexec.New, which runs nothing, or list it in realExecution with the reason",
+				where, strings.Join(found[where], ", "))
+		}
+	}
+	for _, where := range slices.Sorted(maps.Keys(realExecution)) {
+		name := where[strings.LastIndex(where, ":")+1:]
+		if !strings.HasPrefix(name, "Test") && !slices.Contains(execHelpers, name) && !slices.Contains(containedHelpers, name) {
+			t.Errorf("%s is a helper that starts processes: add it to execHelpers so its callers are listed too", where)
+		}
+		if found[where] == nil {
+			t.Errorf("%s is listed in realExecution but starts nothing: remove the entry", where)
+		}
+	}
+}

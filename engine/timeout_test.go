@@ -10,10 +10,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 func TestTimeout_HappyPath(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo ok"))
 
 	res := eng.Execute(context.Background(), Request{
 		Command:        "echo ok",
@@ -30,6 +33,7 @@ func TestTimeout_HappyPath(t *testing.T) {
 
 func TestTimeout_KillsRunawayProcess(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("sleep 10"))
 
 	start := time.Now()
 	res := eng.Execute(context.Background(), Request{
@@ -52,6 +56,7 @@ func TestTimeout_KillsRunawayProcess(t *testing.T) {
 
 func TestTimeout_ZeroValueMeansNoTimeout(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo no-timeout"))
 
 	res := eng.Execute(context.Background(), Request{
 		Command:        "echo no-timeout",
@@ -68,6 +73,7 @@ func TestTimeout_ZeroValueMeansNoTimeout(t *testing.T) {
 
 func TestTimeout_AuditRecordsExpectedAndActual(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("echo x"))
 
 	_ = eng.Execute(context.Background(), Request{
 		Command:                 "echo x",
@@ -102,6 +108,7 @@ func TestTimeout_AuditRecordsExpectedAndActual(t *testing.T) {
 
 func TestTimeout_AuditFlagsTimeout(t *testing.T) {
 	eng := newTestEngineWithL3(t)
+	eng.runCommandFn = testexec.Real(t, testexec.Sh("sleep 10"))
 
 	_ = eng.Execute(context.Background(), Request{
 		Command:        "sleep 10",
@@ -128,6 +135,7 @@ func TestTimeout_AppliesToScriptHashPath(t *testing.T) {
 	eng, _ := newTestEngineForScriptGate(t)
 	dir := t.TempDir()
 	path := writeShellScript(t, dir, "slow.sh", "#!/bin/bash\nsleep 10\n")
+	eng.runCommandFn = testexec.Real(t, []string{"bash", "-c", "#!/bin/bash\nsleep 10\n", "slow.sh"})
 
 	// First-encounter: approve the script content.
 	eval := eng.Evaluate(context.Background(), Request{Command: "bash slow.sh", Cwd: dir})

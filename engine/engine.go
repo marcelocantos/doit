@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/marcelocantos/doit/internal/audit"
@@ -44,6 +45,10 @@ type Options struct {
 	// DisableProjectAutoAllow keeps project discovery and config overlays
 	// while requiring policy decisions for commands inferred from repo files.
 	DisableProjectAutoAllow bool
+	// RunCommand starts every command the engine runs and waits for it.
+	// Nil means (*exec.Cmd).Run. Tests set it (see internal/testexec);
+	// under go test a nil RunCommand panics instead of running anything.
+	RunCommand func(*exec.Cmd) error
 }
 
 // Request describes a command to evaluate or execute.
@@ -158,6 +163,9 @@ type Engine struct {
 	// read and hashed a script and before its interpreter starts.
 	beforeScriptRun func()
 
+	// runCommandFn is Options.RunCommand.
+	runCommandFn func(*exec.Cmd) error
+
 	l1Mu      sync.RWMutex
 	l2Mu      sync.RWMutex
 	sessionMu sync.RWMutex
@@ -233,6 +241,7 @@ func New(opts Options, engineOpts ...EngineOption) (*Engine, error) {
 
 	e := &Engine{
 		cfg:           cfg,
+		runCommandFn:  opts.RunCommand,
 		reg:           reg,
 		logger:        logger,
 		storePath:     cfg.Policy.Level2Path,
@@ -968,7 +977,7 @@ func (e *Engine) runScriptCommand(ctx context.Context, req Request, sg scriptGat
 	}
 
 	start := time.Now()
-	err := cmd.Run()
+	err := e.start(cmd)
 	duration := time.Since(start)
 
 	exitCode := 0
@@ -1041,6 +1050,19 @@ func (e *Engine) logScriptEvent(req Request, decision, ruleID, hash, scriptPath,
 	}
 	_, err := e.logAudit(req.command(), nil, nil, exitCode, reason, 0, req.Cwd, req.Retry, opts)
 	return err
+}
+
+// start is the only place the engine starts a process.
+func (e *Engine) start(cmd *exec.Cmd) error {
+	if e.runCommandFn != nil {
+		return e.runCommandFn(cmd)
+	}
+	// A test that forgot its fake must not reach the machine it runs
+	// on: a broken deny check would run what it was asked to refuse.
+	if testing.Testing() {
+		panic(fmt.Sprintf("doit: a test reached the real executor with %q; set Options.RunCommand (internal/testexec)", cmd.Args))
+	}
+	return cmd.Run()
 }
 
 // Execute evaluates policy and, if allowed, runs the command via sh -c.
@@ -2002,7 +2024,7 @@ func (e *Engine) runShellCommand(ctx context.Context, args []string, req Request
 	}
 
 	start := time.Now()
-	err := cmd.Run()
+	err := e.start(cmd)
 	duration := time.Since(start)
 
 	exitCode := 0

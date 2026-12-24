@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // Adapted from defect hunt C (2026-11-20, docs/audits/defect-hunt-2026-11-20-c.md
@@ -28,7 +30,7 @@ func huntEngine(t *testing.T) *Engine {
 	), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatal(err)
 	}

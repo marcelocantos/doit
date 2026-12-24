@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // newTestEngineForScriptGate returns an engine with an isolated script
@@ -133,6 +134,7 @@ func TestScriptGate_ExecuteRunsApprovedScript(t *testing.T) {
 	eng, _ := newTestEngineForScriptGate(t)
 	dir := t.TempDir()
 	path := writeShellScript(t, dir, "run.sh", "#!/bin/bash\necho approved-output\n")
+	eng.runCommandFn = testexec.Real(t, []string{"bash", "-c", "#!/bin/bash\necho approved-output\n", "run.sh"})
 
 	eval := eng.Evaluate(context.Background(), Request{Command: "bash run.sh", Cwd: dir})
 	if _, err := eng.ApproveScript(eval.ScriptApproval.ContentHash, path, ""); err != nil {

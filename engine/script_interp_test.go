@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // fakeInterpreter writes an executable named name in dir that records
@@ -81,6 +83,11 @@ func TestScriptGateResolvesOnlyRootOwnedInterpreters(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	writeShellScript(t, dir, "ok.sh", "echo approved-body\n")
 	writeShellScript(t, dir, "direct.sh", "#!/usr/bin/env sh\necho approved-direct\n")
+	eng.runCommandFn = testexec.Real(t,
+		[]string{"bash", "-c", "echo approved-body\n", "ok.sh"},
+		[]string{"sh", "-c", "echo approved-body\n", "ok.sh"},
+		[]string{"sh", "-c", "#!/usr/bin/env sh\necho approved-direct\n", "./direct.sh"},
+	)
 	ctx := context.Background()
 	for _, tc := range []struct{ cmd, want string }{
 		{"bash ok.sh", "approved-body"},

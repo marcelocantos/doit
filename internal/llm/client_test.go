@@ -165,3 +165,11 @@ func TestPromptTimeout(t *testing.T) {
 		t.Fatal("expected timeout error, got nil")
 	}
 }
+
+// With no CommandFunc and no fake claude on PATH, go test starts nothing.
+func TestPromptNeverStartsTheRealClaudeUnderTest(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, err := (&Client{}).Prompt(context.Background(), "test"); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("want a refusal, got %v", err)
+	}
+}

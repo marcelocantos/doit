@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // approveScriptBytes records an approval for body run by any of the
@@ -56,6 +57,13 @@ func TestApprovedScriptReadsSiblingThroughDollarZero(t *testing.T) {
 	body := []byte("#!/bin/sh\nprintf '%s|%s|%s|' \"$0\" \"$#\" \"$1\"\ncat \"$(dirname \"$0\")/sibling.txt\"\n")
 	script := writeShellScript(t, sub, "run.sh", string(body))
 	approveScriptBytes(t, eng, body, script)
+	b := string(body)
+	eng.runCommandFn = testexec.Real(t,
+		[]string{"sh", "-c", b, "tools/run.sh", "a b", "c"},
+		[]string{"bash", "-c", b, script, "a b", "c"},
+		[]string{"/bin/sh", "-c", b, "./tools/run.sh", "a b", "c"}, // direct: the shebang names it
+		[]string{"/bin/sh", "-c", b, "../" + filepath.Base(project) + "/tools/run.sh", "a b", "c"},
+	)
 
 	for _, tc := range []struct {
 		command, cwd, dollarZero string
@@ -84,6 +92,7 @@ func TestApprovedScriptRunsHashedBytes(t *testing.T) {
 	body := []byte("#!/bin/sh\nprintf approved-body\n")
 	path := writeShellScript(t, dir, "run.sh", string(body))
 	hash := approveScriptBytes(t, eng, body, path)
+	eng.runCommandFn = testexec.New(t).Prints("approved-body", "sh", "-c", string(body), path).Run
 	eng.beforeScriptRun = func() {
 		replacement := "#!/bin/sh\ntouch " + marker + "\nprintf replaced-body\n"
 		if err := os.WriteFile(path, []byte(replacement), 0o700); err != nil {
@@ -115,6 +124,8 @@ func TestScriptFlipLoopNeverRunsUnapprovedBytes(t *testing.T) {
 	approved := []byte("#!/bin/sh\nprintf approved\n")
 	other := []byte("#!/bin/sh\nprintf unapproved\n")
 	approveScriptBytes(t, eng, approved, path)
+	// Any other body in the argument vector fails the test.
+	eng.runCommandFn = testexec.New(t).Prints("approved", "sh", "-c", string(approved), path).Run
 	for name, body := range map[string][]byte{"a": approved, "b": other} {
 		if err := os.WriteFile(filepath.Join(dir, name), body, 0o700); err != nil {
 			t.Fatal(err)
@@ -176,6 +187,7 @@ func TestSymlinkedScriptRunsBytesReadThroughLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	approveScriptBytes(t, eng, body, real)
+	eng.runCommandFn = testexec.New(t).Prints("link.sh:approved", "sh", "-c", string(body), "link.sh").Run
 	eng.beforeScriptRun = func() {
 		if err := os.Remove(link); err != nil {
 			t.Error(err)
@@ -244,6 +256,7 @@ func TestDirectScriptKeepsShebangOptions(t *testing.T) {
 	body := "#!/bin/sh -e\nfalse\nprintf after-failure\n"
 	writeShellScript(t, dir, "strict.sh", body)
 	approveScriptBytes(t, eng, []byte(body), "strict.sh")
+	eng.runCommandFn = testexec.Real(t, []string{"/bin/sh", "-e", "-c", body, "./strict.sh"})
 	res := eng.Execute(context.Background(), Request{Command: "./strict.sh", Cwd: dir})
 	if res.PolicyDecision != "allow" || res.ExitCode == 0 || strings.Contains(res.Stdout, "after-failure") {
 		t.Fatalf("shebang -e was dropped: %+v", res)

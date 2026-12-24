@@ -12,6 +12,7 @@ import (
 
 	"github.com/marcelocantos/doit/internal/policy"
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // The Fable probe of eff03fa, kept as the regression corpus for the D2
@@ -206,7 +207,7 @@ func TestFableD2LearnedAndResidueStay(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath, DisableProjectAutoAllow: true})
+	eng, err := New(Options{ConfigPath: cfgPath, DisableProjectAutoAllow: true, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,10 +16,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // Property (defect hunt 2026-11-20 findings 1 and 2): doit's verdict on a
@@ -293,6 +296,10 @@ type tracer struct {
 	work string
 	log  string
 	runs int // traces so far: each writes its own log
+	// contain is the argument vector put in front of sh. The generated
+	// commands name / and /usr, so PATH alone is not enough to keep them
+	// off the machine: see containment.
+	contain []string
 	// waitDelay is how long a trace waits, after sh exits, for the
 	// processes sh left behind. Zero means defaultTraceWaitDelay.
 	waitDelay time.Duration
@@ -323,6 +330,7 @@ func newTracer(t *testing.T) *tracer {
 			t.Fatal(err)
 		}
 	}
+	tr.contain = containment(t, root, self)
 	for _, n := range recordedNames {
 		if err := os.Symlink(self, filepath.Join(tr.bin, n)); err != nil {
 			t.Fatal(err)
@@ -362,6 +370,54 @@ exec "$@"
 	return tr
 }
 
+const sandboxExec = "/usr/bin/sandbox-exec"
+
+// containment has the operating system hold the traced shell: it may
+// write only under root, and may start only the shells, the wrappers'
+// targets, this test binary and root's own scripts. No rm, find or git
+// of the machine's can start, whatever PATH or the command says.
+//
+// Only macOS has this here. Elsewhere the trace runs on a disposable CI
+// machine or not at all.
+func containment(t *testing.T, root, self string) []string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		if os.Getenv("GITHUB_ACTIONS") != "true" {
+			t.Skip("no sandbox on this system; this test runs real shell commands only under one, or on a disposable CI runner")
+		}
+		return nil
+	}
+	resolved := func(p string) string {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strconv.Quote(r)
+	}
+	profile := "(version 1)(allow default)(deny network*)" +
+		"(deny file-write*)(allow file-write* (literal \"/dev/null\") (subpath " + resolved(root) + "))" +
+		"(deny process-exec*)(allow process-exec* (literal \"/bin/sh\") (literal \"/bin/bash\")" +
+		" (literal \"/usr/bin/env\") (literal \"/usr/bin/nice\") (literal \"/usr/bin/nohup\")" +
+		" (subpath " + resolved(root) + ") (literal " + resolved(self) + "))"
+	return []string{sandboxExec, "-p", profile}
+}
+
+// The containment holds with PATH out of the picture: a program of the
+// machine's does not start, and nothing outside the trace is written.
+func TestShellTracerIsContained(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec is macOS")
+	}
+	tr := newTracer(t)
+	outside := filepath.Join(t.TempDir(), "outside")
+	if got := tr.trace(t, "/usr/bin/true && rm started; echo x > "+outside); len(got) != 0 {
+		t.Errorf("a program of the machine's started: %q", argvs(got))
+	}
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Errorf("the traced shell wrote outside its directory (err=%v)", err)
+	}
+}
+
 // syntaxOK reports whether sh accepts cmd without running it.
 func (tr *tracer) syntaxOK(cmd string) bool {
 	c := exec.Command(tr.sh, "-n", "-c", cmd)
@@ -393,11 +449,12 @@ func (tr *tracer) traceErr(t *testing.T, cmd string) ([]tracedRun, error) {
 	defer os.Remove(log)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, tr.sh, "-c", cmd+"\nwait")
+	argv := append(slices.Clone(tr.contain), tr.sh, "-c", cmd+"\nwait")
+	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.Dir = tr.work
 	c.Env = []string{
 		"PATH=" + tr.bin, "HOME=" + tr.home, recorderEnv + "=" + log,
-		"DOIT_TEST_HOME=" + tr.home,
+		"DOIT_TEST_HOME=" + tr.home, "TMPDIR=" + filepath.Dir(tr.log),
 		"R=rm", "D=/", "U=/usr", "S=-rf /", "E=", "Q=a b", "F=-rf",
 	}
 	// Every process the command starts inherits one of these pipes (the
@@ -509,7 +566,7 @@ tests = [
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath, ProjectRoot: projectRoot})
+	eng, err := New(Options{ConfigPath: cfgPath, ProjectRoot: projectRoot, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatal(err)
 	}

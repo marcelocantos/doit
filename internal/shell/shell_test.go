@@ -135,7 +135,7 @@ func TestLiteralWordsMatchTheShell(t *testing.T) {
 		`p "\$x" "\\" "\a" '\n' \\ \'`,
 		"p a\\\nb 'c\nd'",
 		`p "a\"b" 'it'\''s'`,
-		`p -rf '/' /"usr" \/usr`,
+		`p -rf '/nx' /"nx2" \/nx3`,
 		`p [ ] '[' a[ {} { } a,b`,
 		`p '*' "?" \[a]`,
 	} {
@@ -147,7 +147,9 @@ func TestLiteralWordsMatchTheShell(t *testing.T) {
 		if c == nil || !c.Literal() {
 			t.Fatalf("%q: not a single literal command", in)
 		}
-		out, err := exec.Command(sh, "-c", `p() { printf '%s\0' "$@"; }; `+in).Output()
+		cmd := exec.Command(sh, "-c", `p() { printf '%s\0' "$@"; }; `+in)
+		cmd.Dir = t.TempDir()
+		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("%q: sh: %v", in, err)
 		}

@@ -102,22 +102,17 @@ func argvTail(t *testing.T, dir, command string) []string {
 func TestReviewShellExpandsUngatedDollar(t *testing.T) {
 	dir := t.TempDir()
 	writeScript(t, dir, "deploy.sh", printArgs, 0o644)
-	cmd := exec.Command("sh", "-c", "sh deploy.sh $HOME")
+	// A variable of the test's own: the shell is real, so the word it
+	// expands is never the owner's home.
+	cmd := exec.Command("sh", "-c", "sh deploy.sh $DOIT_REVIEW_WORD")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "HOME=/tmp/review-home")
+	cmd.Env = append(os.Environ(), "DOIT_REVIEW_WORD=review-word")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out) == "</tmp/review-home>" || strings.Contains(string(out), "$HOME") {
-		// The shell expanded it. The gate did not see the command.
-		if !strings.Contains(string(out), "/tmp/review-home") {
-			t.Fatalf("shell output %q", out)
-		}
-		if strings.Contains(string(out), "$HOME") {
-			t.Fatalf("shell left $HOME literal: %q", out)
-		}
-		return
+	// The shell expanded it. The gate did not see the command.
+	if string(out) != "<review-word>" {
+		t.Fatalf("output %q", out)
 	}
-	t.Fatalf("output %q", out)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/marcelocantos/doit/engine"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // countingHandler answers every decision prompt with decision and
@@ -52,7 +53,10 @@ func learningClient(t *testing.T, h server.ElicitationHandler) (*mcpclient.Clien
 	), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(engine.Options{ConfigPath: cfgPath})
+	// Allowed or not, nothing runs. "&& true" is the one line the human
+	// approves in this file.
+	fake := testexec.New(t).Expect(testexec.Sh("bash ok.sh && true")...)
+	eng, err := engine.New(engine.Options{ConfigPath: cfgPath, RunCommand: fake.Run})
 	if err != nil {
 		t.Fatal(err)
 	}

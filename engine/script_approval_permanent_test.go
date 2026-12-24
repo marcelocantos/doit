@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/script"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 // 🎯T76, D2 (gate soundness, 2026-11-22): one approval of a wrapper that runs
@@ -198,7 +199,7 @@ func newScriptGateEngine(t *testing.T, rule string) *Engine {
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng, err := New(Options{ConfigPath: cfgPath})
+	eng, err := New(Options{ConfigPath: cfgPath, RunCommand: testexec.New(t).Run})
 	if err != nil {
 		t.Fatal(err)
 	}

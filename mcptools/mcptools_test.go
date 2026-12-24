@@ -16,6 +16,7 @@ import (
 
 	"github.com/marcelocantos/doit/engine"
 	"github.com/marcelocantos/doit/internal/mcpinventory"
+	"github.com/marcelocantos/doit/internal/testexec"
 )
 
 func TestRegister_AddsTools(t *testing.T) {
@@ -122,7 +123,7 @@ func TestExecute_ElicitationErrorCreatesNoMarker(t *testing.T) {
 // 🎯T57: rotation is a defined operation: it archives the log beside
 // itself and starts the new file with a record that chains to it.
 func TestAuditRotate(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineRunning(t, testexec.New(t).Expect(testexec.Sh("printf x")...).Run)
 	if res := eng.Execute(context.Background(), engine.Request{Command: "printf x", Cwd: t.TempDir(), Retry: true}); res.AuditSeq == 0 {
 		t.Fatalf("fixture: nothing recorded: %+v", res)
 	}
@@ -216,7 +217,10 @@ func TestPolicyStatus(t *testing.T) {
 }
 
 func TestApprove_PreservesHumanApproval(t *testing.T) {
-	eng := newTestEngine(t)
+	eng := newTestEngineRunning(t, testexec.New(t).
+		Prints("approved", testexec.Sh("printf approved")...).
+		Prints("approved", testexec.Sh("printf  approved")...).
+		Run)
 	ctx := context.Background()
 	for _, command := range []string{"printf approved", "printf  approved"} {
 		t.Run(command, func(t *testing.T) {
@@ -477,14 +481,27 @@ func textContent(t *testing.T, result *mcp.CallToolResult) string {
 	return tc.Text
 }
 
+// newTestEngine builds an engine that runs nothing and fails the test if
+// a command is started.
 func newTestEngine(t *testing.T) *engine.Engine {
 	return newTestEngineWithDangerous(t, true)
+}
+
+// newTestEngineRunning is newTestEngine with run standing in for the
+// executor.
+func newTestEngineRunning(t *testing.T, run testexec.Runner) *engine.Engine {
+	return buildTestEngine(t, true, run)
 }
 
 // newTestEngineWithDangerous builds a test engine and lets the caller pin
 // whether the dangerous tier is enabled. The check_config tests need both
 // states to verify §4 reporting.
 func newTestEngineWithDangerous(t *testing.T, dangerous bool) *engine.Engine {
+	t.Helper()
+	return buildTestEngine(t, dangerous, testexec.New(t).Run)
+}
+
+func buildTestEngine(t *testing.T, dangerous bool, run testexec.Runner) *engine.Engine {
 	t.Helper()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -499,7 +516,7 @@ func newTestEngineWithDangerous(t *testing.T, dangerous bool) *engine.Engine {
 			"policy:\n  level1_enabled: true\n  level2_enabled: false\n  level3_enabled: false\n",
 	), 0600)
 
-	eng, err := engine.New(engine.Options{ConfigPath: cfgPath})
+	eng, err := engine.New(engine.Options{ConfigPath: cfgPath, RunCommand: run})
 	if err != nil {
 		t.Fatalf("newTestEngine: %v", err)
 	}
