@@ -529,8 +529,13 @@ func (p *Policy) Check(self, pathList string) Report {
 	}
 	for _, c := range p.PassThrough {
 		words := strings.Fields(c.Command)
+		if len(words) == 0 {
+			continue
+		}
 		if program := lookUp(words[0], "/", PassThroughPath); program == "" {
 			warn("pass-through %q: %s is not in %s, the PATH a pass-through command gets; give its absolute path", c.Command, words[0], PassThroughPath)
+		} else if !present(program) {
+			warn("pass-through %q: %s does not exist", c.Command, program)
 		} else if p.writable(program) {
 			warn("pass-through %q: %s is in a folder commands may write, so a command could replace what runs unguarded", c.Command, program)
 		}
