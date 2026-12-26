@@ -202,3 +202,22 @@ func TestProfileDeniesFirstThenAllows(t *testing.T) {
 		t.Errorf("profile lets projB be removed from:\n%s", profile)
 	}
 }
+
+// A worktree's .git file says where its git folder is, and a command can
+// write that file. Whatever it says, the removal scope stays inside the
+// projects folders.
+func TestRemoveScopeIgnoresAGitFileThatPointsOutside(t *testing.T) {
+	w := newWorld(t)
+	stray := filepath.Join(w.work, "org", "stray")
+	os.MkdirAll(stray, 0o755)
+	for _, target := range []string{filepath.Join(w.home, "Documents"), w.home, "/", w.cache} {
+		os.WriteFile(filepath.Join(stray, ".git"), []byte("gitdir: "+target+"\n"), 0o644)
+		got := w.policy.RemoveScope(stray, []string{"git", "status"})
+		if !slices.Equal(got, []string{stray}) {
+			t.Errorf(".git naming %s: scope %q, want only the project", target, got)
+		}
+		if profile := w.policy.Profile(got); strings.Contains(profile, `(allow file-write-unlink (subpath "`+stray+`") (subpath`) {
+			t.Errorf(".git naming %s: profile opens more than the project:\n%s", target, profile)
+		}
+	}
+}

@@ -1,0 +1,38 @@
+#!/bin/sh
+# claude-safesh: start Claude Code with safesh as the shell for its
+# commands. For a T3 provider instance's binaryPath, or by hand.
+#
+# It sits beside the safesh binary and a link to it named safesh-prefix
+# (Claude Code gives its prefix one word, the command, and safesh takes
+# that form under this name). All three belong in a folder no guarded
+# command can write, such as ~/.config/safesh. See docs/safesh.md.
+#
+# The Claude Code binary is $SAFESH_CLAUDE, or ~/.local/bin/claude.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+prefix=$here/safesh-prefix
+claude=${SAFESH_CLAUDE:-$HOME/.local/bin/claude}
+
+fail() {
+	echo "claude-safesh: $1" >&2
+	echo "claude-safesh: Claude Code was not started, so nothing ran unguarded." >&2
+	exit 126
+}
+
+[ -x "$here/safesh" ] || fail "no safesh binary at $here/safesh"
+[ -x "$prefix" ] || fail "no $prefix (make it with: ln -s safesh $prefix)"
+[ -x "$claude" ] || fail "no Claude Code binary at $claude (set SAFESH_CLAUDE)"
+
+# A policy file safesh refuses would fail every command of the session.
+# Say so once, here, instead. Warnings (status 1) are the owner's to
+# weigh and do not stop the session.
+status=0
+report=$("$here/safesh" --check 2>&1) || status=$?
+if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+	echo "$report" >&2
+	fail "safesh --check failed with status $status"
+fi
+
+export CLAUDE_CODE_SHELL_PREFIX="$prefix"
+exec "$claude" "$@"

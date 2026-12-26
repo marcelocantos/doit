@@ -117,7 +117,7 @@ func (s *shell) failureNote() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.hints) == 0 {
-		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove.\n"
+		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove. (If it is \"sandbox_apply: Operation not permitted\", the program starts a sandbox of its own, which cannot nest: give the owner the exact command and folder to list.)\n"
 	}
 	var b strings.Builder
 	b.WriteString("safesh: note: if that failure is \"Operation not permitted\", the likely cause is a path this command named:\n")

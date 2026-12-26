@@ -437,6 +437,12 @@ func (p *Policy) RemoveScope(dir string, args []string) []string {
 			}
 		}
 		for _, dir := range append([]string{root}, gitDirs(root)...) {
+			// A .git file is the project's own text, which any command
+			// may write. Whatever it names, the scope stays inside the
+			// projects folders: it never opens the rest of the disk.
+			if _, ok := anyWithin(p.Projects, dir); !ok {
+				continue
+			}
 			if _, ok := anyWithin(scope, dir); !ok {
 				scope = append(scope, dir)
 			}
