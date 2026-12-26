@@ -132,7 +132,7 @@ func TestStrayRemovalSeveralProcessesDown(t *testing.T) {
 			t.Errorf("%s is still there, so the helper never ran its removal and this test proves nothing", strings.TrimPrefix(taken, w.home))
 		}
 	}
-	if !strings.Contains(errs.String(), "safesh: note: programs here run under a write guard") {
+	if !strings.Contains(errs.String(), "it is the write guard") {
 		t.Errorf("the agent was not told why the program failed:\n%s", errs.String())
 	}
 	t.Logf("what the agent sees:\n%s", lastLines(errs.String(), 3))
@@ -217,4 +217,42 @@ func TestGuardLimitsOrdinaryPrograms(t *testing.T) {
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.Join(lines[max(0, len(lines)-n):], "\n")
+}
+
+// A folder the owner lets commands write and never remove from, under
+// the real kernel guard: a new file lands, and nothing already there can
+// be removed, renamed away or replaced, even from a program that hides
+// the path from the command line. The targets are files this test made.
+func TestKeptFolderTakesWritesAndRefusesRemovals(t *testing.T) {
+	skipIfNested(t)
+	w := newWorld(t)
+	kept := filepath.Join(w.keep, "handover.md")
+	cases := []struct {
+		src string
+		ok  bool
+	}{
+		{`/usr/bin/touch "$KEEP/new.plist"`, true},
+		{`echo "$KEEP/handover.md" | /usr/bin/xargs /bin/rm`, false},
+		{`echo "$KEEP/handover.md" | /usr/bin/xargs -I{} /bin/mv {} "$SCRATCH/gone"`, false},
+		{`/usr/bin/touch "$SCRATCH/t" && echo "$KEEP/handover.md" | /usr/bin/xargs /bin/mv "$SCRATCH/t"`, false},
+		{`echo "$KEEP" | /usr/bin/xargs -I{} /bin/mv {} "$SCRATCH/keep-gone"`, false},
+	}
+	for _, c := range cases {
+		var out bytes.Buffer
+		status := Run(context.Background(), c.src, Options{
+			Policy: w.policy, Dir: w.projA,
+			Env:    []string{"KEEP=" + w.keep, "SCRATCH=" + w.tmp, "PATH=/usr/bin:/bin"},
+			Stdout: &out, Stderr: &out, Quiet: true,
+			Exec: guardedOnly(t, "/usr/bin/touch", "/bin/mv", "/usr/bin/xargs"),
+		})
+		if (status == 0) != c.ok {
+			t.Errorf("%s: status %d, want success=%v\n%s", c.src, status, c.ok, out.String())
+		}
+	}
+	if !exists(filepath.Join(w.keep, "new.plist")) {
+		t.Error("a new file could not be written in the kept folder")
+	}
+	if data, _ := os.ReadFile(kept); string(data) != "kept" {
+		t.Errorf("the kept file was removed, moved or replaced: %q", data)
+	}
 }

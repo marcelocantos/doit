@@ -1,0 +1,102 @@
+# safesh policy. The owner's copy lives at ~/.config/safesh/policy.yaml;
+# without one, safesh uses this file as built in. `safesh --default-policy`
+# prints it, `safesh --check` reads the one in force and says what is
+# wrong with it, `safesh --explain` says what it allows from a folder.
+#
+# No guarded program can write this file: it must lie outside every
+# folder listed below, and safesh refuses to run anything if it does not,
+# if it does not parse, or if it has a key safesh does not know.
+#
+# Paths are absolute, or start with ~/ for the home folder (taken from
+# the user database, never from $HOME). Nothing here is a pattern.
+version: 1
+
+# Write, remove and rename freely.
+temp:
+  - /tmp
+  - /var/tmp
+  - /var/folders
+
+# Tool state and caches: write, remove and rename freely.
+state:
+  - ~/.t3
+  - ~/.claude
+  - ~/.claude_canticode
+  - ~/.codex
+  - ~/.local
+  - ~/.cache
+  - ~/go
+  - ~/.npm
+  - ~/.cargo
+  - ~/.swiftpm
+  - ~/.gradle
+  - ~/.android
+  - ~/Library/Caches
+  - ~/Library/Developer
+  - /opt/homebrew
+
+# Folders of projects (repositories and worktrees). Write anywhere
+# inside; remove and rename only inside the project the command runs in
+# or names. A projects folder inside a state folder takes this rule.
+projects:
+  - ~/work
+  - ~/worktrees
+  - ~/think
+  - /Volumes/Storage/worktrees
+  - ~/.t3/worktrees
+  - ~/.codex/worktrees
+
+# Write, but never remove or rename anything inside.
+write_no_remove:
+  - ~/.t3-rescue
+  - ~/Library/LaunchAgents
+
+# Never removed or renamed, with everything inside and every folder
+# above, whatever the lists above say. Grants no write. The disk root,
+# the home folder and the folders above it, each folder listed above, a
+# folder holding several repositories and a repository's main checkout
+# are never removable without being listed.
+never_remove: []
+
+# Programs that start their own sandbox, which macOS refuses inside
+# another one. They run outside the kernel guard, logged. `program` is
+# the program file's absolute path: a name would match any file given
+# that name. `args`, when set, must be the first arguments.
+unguarded_programs:
+  - program: /usr/bin/swift
+    args: [build]
+    reason: SwiftPM starts its own sandbox
+  - program: /usr/bin/swift
+    args: [test]
+    reason: SwiftPM starts its own sandbox
+  - program: /usr/bin/swift
+    args: [run]
+    reason: SwiftPM starts its own sandbox
+  - program: /usr/bin/swift
+    args: [package]
+    reason: SwiftPM starts its own sandbox
+  - program: /usr/bin/sandbox-exec
+    reason: applies its own profile
+  - program: ~/.local/bin/codex
+    reason: sandboxes the commands it runs
+
+# Single commands, each in one project, that run outside the kernel
+# guard because they start their own sandbox. `project` is the main
+# checkout; the rule also holds in its worktrees. `argv` is the command
+# word for word; `more_args: true` lets further words follow. Example:
+#   - project: ~/work/github.com/marcelocantos/jevons
+#     argv: [make, test-service]
+#     reason: the target runs under scripts/sandbox.py
+unguarded_commands: []
+
+# The harness's own commands. With CLAUDE_CODE_SHELL_PREFIX set, Claude
+# Code runs its hooks and MCP servers through safesh too, each as one
+# string. A string listed here, byte for byte, is run by /bin/bash as it
+# is; any other is interpreted and guarded like an agent's command.
+# Example:
+#   - command: python3 ~/.claude/hooks/house-rules.py
+#     reason: house rules hook
+passthrough: []
+
+# Where events are logged. Must lie outside every folder listed above.
+log: ~/Library/Logs/safesh/safesh.jsonl

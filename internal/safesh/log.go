@@ -17,8 +17,8 @@ type Event struct {
 	PID  int    `json:"pid"`
 	// Kind is "run" (one per invocation), "refused" (a policy refusal),
 	// "unguarded" (a self-sandboxing program started outside the kernel
-	// guard), "passthrough" (a harness command, not an agent's, run by
-	// the system shell) or "inherited" (already inside a guard).
+	// guard) or "passthrough" (a harness command the owner listed, run
+	// by the system shell as it is).
 	Kind    string   `json:"event"`
 	Dir     string   `json:"cwd,omitempty"`
 	Command string   `json:"command,omitempty"`

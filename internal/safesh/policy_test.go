@@ -16,7 +16,10 @@ import (
 // worktree, a cache and a temporary folder. No test names the real home.
 type world struct {
 	root, home, work, projA, projB, tree, cache, tmp string
-	policy                                           *Policy
+	// keep is a folder commands may write and never remove from; selfbox
+	// is a program file that stands for one that starts its own sandbox.
+	keep, selfbox string
+	policy        *Policy
 }
 
 func newWorld(t *testing.T) *world {
@@ -31,11 +34,13 @@ func newWorld(t *testing.T) *world {
 	w.tree = filepath.Join(w.home, "trees", "projA-fix")
 	w.cache = filepath.Join(w.home, "cache")
 	w.tmp = filepath.Join(root, "tmp")
+	w.keep = filepath.Join(w.home, "rescue")
+	w.selfbox = filepath.Join(root, "tools", "selfbox")
 	for _, dir := range []string{
 		filepath.Join(w.home, "Documents"), filepath.Join(w.home, "keys"),
 		filepath.Join(w.projA, ".git", "worktrees", "projA-fix"), filepath.Join(w.projA, "build"), filepath.Join(w.projA, "src"),
 		filepath.Join(w.projB, ".git"), w.tree, w.cache, w.tmp,
-		filepath.Join(w.work, "notes"),
+		filepath.Join(w.work, "notes"), w.keep, filepath.Dir(w.selfbox),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -52,8 +57,10 @@ func newWorld(t *testing.T) *world {
 		filepath.Join(w.tree, ".git"):                                         "gitdir: " + filepath.Join(w.projA, ".git", "worktrees", "projA-fix") + "\n",
 		filepath.Join(w.projA, ".git", "worktrees", "projA-fix", "commondir"): "../..\n",
 		filepath.Join(w.cache, "blob"):                                        "cached",
+		filepath.Join(w.keep, "handover.md"):                                  "kept",
+		w.selfbox:                                                             "#!/bin/sh\n",
 	} {
-		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(data), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,8 +69,9 @@ func newWorld(t *testing.T) *world {
 		Projects: []string{w.work, filepath.Join(w.home, "trees")},
 		State:    []string{w.cache},
 		Temp:     []string{w.tmp},
+		Keep:     []string{w.keep},
 		Unguarded: []Unguarded{
-			{Program: "swift", Args: []string{"build"}, Reason: "SwiftPM starts its own sandbox"},
+			{Program: w.selfbox, Args: []string{"build"}, Reason: "starts its own sandbox"},
 		},
 	}
 	return w
@@ -92,6 +100,8 @@ func TestCheckRemove(t *testing.T) {
 		{filepath.Join(w.work, "notes"), ""},
 		{filepath.Join(w.cache, "blob"), ""},
 		{filepath.Join(w.tmp, "anything"), ""},
+		{w.keep, "holds many projects"}, // a listed folder itself
+		{filepath.Join(w.keep, "handover.md"), "nothing to be removed"},
 	}
 	for _, c := range cases {
 		r := w.policy.CheckRemove(c.path)

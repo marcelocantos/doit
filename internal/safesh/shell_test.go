@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"mvdan.cc/sh/v3/interp"
 )
 
 // recorder stands in for the program starter: it records each argument
@@ -172,30 +174,42 @@ func TestProgramsStartInsideTheGuard(t *testing.T) {
 // by name, and each use is logged. Anything else stays inside.
 func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	w := newWorld(t)
-	res := interpret(t, w, w.projA, `swift build -c release; swift format .`, false, nil)
-	if len(res.calls) != 2 {
+	onPath := func(o *Options) { o.Env = append(o.Env, "PATH="+filepath.Dir(w.selfbox)+":/usr/bin:/bin") }
+	// A file of the same name that is not the listed file.
+	if err := os.WriteFile(filepath.Join(w.projA, "selfbox"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := interpret(t, w, w.projA, `selfbox build -c release; selfbox format .; ./selfbox build; env A=1 nice selfbox build`, false, onPath)
+	if len(res.calls) != 4 {
 		t.Fatalf("calls %q", res.calls)
 	}
-	if c := res.calls[0]; filepath.Base(c[0]) != "swift" || !slices.Equal(c[1:], []string{"build", "-c", "release"}) {
-		t.Errorf("swift build was not started directly: %q", res.calls[0])
+	if c := res.calls[0]; !slices.Equal(c, []string{w.selfbox, "build", "-c", "release"}) {
+		t.Errorf("selfbox build was not started directly: %q", c)
 	}
 	if res.calls[1][0] != SandboxExec {
-		t.Errorf("swift format is not on the list and must be guarded: %q", res.calls[1])
+		t.Errorf("selfbox format is not on the list and must be guarded: %q", res.calls[1])
+	}
+	if res.calls[2][0] != SandboxExec {
+		t.Errorf("another file named selfbox must be guarded: the rule is for a file, not a name: %q", res.calls[2])
+	}
+	// Behind wrappers, the program started is the file that was judged.
+	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "A=1", "nice", w.selfbox, "build"}) {
+		t.Errorf("wrapped selfbox build: %q", c)
 	}
 	unguarded := 0
 	for _, e := range res.events {
 		if e.Kind == "unguarded" {
 			unguarded++
-			if e.Why == "" || !slices.Equal(e.Argv, []string{"swift", "build", "-c", "release"}) {
+			if e.Why == "" || len(e.Argv) < 2 {
 				t.Errorf("unguarded event lacks its reason or argv: %+v", e)
 			}
 		}
 	}
-	if unguarded != 1 {
+	if unguarded != 2 {
 		t.Errorf("%d unguarded events, want 1: %+v", unguarded, res.events)
 	}
 	// The interpreter's own checks still apply to an unguarded program.
-	res = interpret(t, w, w.projA, `swift build > ~/dotfile`, true, nil)
+	res = interpret(t, w, w.projA, `selfbox build > ~/dotfile`, true, onPath)
 	if res.status != RefusedStatus {
 		t.Errorf("redirect from an unguarded program into home: status %d", res.status)
 	}
@@ -204,8 +218,14 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 // A nested shell is this interpreter again, so the policy follows it.
 func TestNestedShellsReenterTheInterpreter(t *testing.T) {
 	w := newWorld(t)
-	res := interpret(t, w, w.projA, `bash -c 'make all'; sh ./build.sh`, false, func(o *Options) { o.Self = "/opt/safesh/bin/safesh" })
-	want := [][]string{{"/opt/safesh/bin/safesh", "-c", "make all"}, {"/opt/safesh/bin/safesh", "./build.sh"}}
+	// The third is safesh called by its own name, asking for the
+	// harness's pass-through: it is a nested shell like the others.
+	res := interpret(t, w, w.projA, `bash -c 'make all'; sh ./build.sh; "$SELF" --prefix 'python3 hook.py'`, false, func(o *Options) {
+		o.Self = w.selfbox
+		o.Env = append(o.Env, "SELF="+w.selfbox)
+	})
+	want := [][]string{{w.selfbox, NestedFlag, "-c", "make all"}, {w.selfbox, NestedFlag, "./build.sh"},
+		{w.selfbox, NestedFlag, "--prefix", "python3 hook.py"}}
 	if !slices.EqualFunc(res.calls, want, slices.Equal[[]string]) {
 		t.Errorf("calls %q, want %q", res.calls, want)
 	}
@@ -265,5 +285,135 @@ func TestEveryRunIsLogged(t *testing.T) {
 	e := res.events[0]
 	if e.Kind != "run" || e.Command != `echo hi; false` || e.Exit == nil || *e.Exit != 1 || e.Harness != "claude-code" || e.Dir != w.projA {
 		t.Errorf("run event %+v", e)
+	}
+}
+
+// A make target that starts its own sandbox runs outside the kernel
+// guard only as the listed command, and only in the listed project or
+// one of its worktrees. The same words elsewhere, or other words there,
+// stay inside.
+func TestProjectCommandsRunUnguardedOnlyInTheirProject(t *testing.T) {
+	w := newWorld(t)
+	w.policy.Commands = []UnguardedCommand{
+		{Project: w.projA, Argv: []string{"make", "gate"}, Reason: "the gate starts its own sandbox"},
+		{Project: w.projA, Argv: []string{"make", "test"}, MoreArgs: true, Reason: "tests start their own sandbox"},
+	}
+	cases := []struct {
+		dir, src string
+		direct   bool
+	}{
+		{w.projA, `make gate`, true},
+		{filepath.Join(w.projA, "src"), `make gate`, true},
+		{w.tree, `make gate`, true}, // a worktree of the project
+		{w.projA, `make test PKG=./x`, true},
+		{w.projB, `make gate`, false}, // another project
+		{w.home, `make gate`, false},  // no project
+		{w.projA, `make gate clean`, false},
+		{w.projA, `make`, false},
+		{w.projA, `make -C ../projB gate`, false},
+		{w.projA, `gmake gate`, false},
+		{w.projA, `env X=1 make gate`, false},
+	}
+	for _, c := range cases {
+		res := interpret(t, w, c.dir, c.src, false, nil)
+		if len(res.calls) != 1 {
+			t.Fatalf("%s in %s: calls %q", c.src, c.dir, res.calls)
+		}
+		if direct := res.calls[0][0] != SandboxExec; direct != c.direct {
+			t.Errorf("%s in %s: started directly = %v, want %v: %q", c.src, c.dir, direct, c.direct, res.calls[0])
+		}
+		logged := slices.ContainsFunc(res.events, func(e Event) bool { return e.Kind == "unguarded" && e.Why != "" })
+		if logged != c.direct {
+			t.Errorf("%s in %s: unguarded event logged = %v, want %v", c.src, c.dir, logged, c.direct)
+		}
+	}
+	// A folder that only claims to be a worktree of the project, by a
+	// .git file of its own, is a worktree as far as this rule can tell:
+	// the rule trusts what is inside a projects folder. Pinned so the
+	// trust is not widened or narrowed by accident.
+	fake := filepath.Join(w.work, "org", "lookalike")
+	os.MkdirAll(fake, 0o755)
+	os.WriteFile(filepath.Join(fake, ".git"), []byte("gitdir: "+filepath.Join(w.projA, ".git", "worktrees", "projA-fix")+"\n"), 0o644)
+	if res := interpret(t, w, fake, `make gate`, false, nil); res.calls[0][0] == SandboxExec {
+		t.Errorf("a folder whose .git names the project's git folder is treated as its worktree; this changed")
+	}
+}
+
+// claudeWrapper is the wrapper Claude Code 2.1.358 put around an agent's
+// command, captured by a logging prefix on 27 December 2026.
+func claudeWrapper(command string) string {
+	quoted := "'" + strings.ReplaceAll(command, "'", `'"'"'`) + "'"
+	return `source /Users/x/.claude/shell-snapshots/snapshot-zsh-gdblsjwlofqz.sh 2>/dev/null || true && { \builtin shopt -u extglob failglob || \builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS; } >/dev/null 2>&1 || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && eval ` + quoted + ` < /dev/null && pwd -P >| /tmp/claude-03b0-cwd`
+}
+
+// A harness command passes through only as the whole string the owner
+// listed. Whatever an agent types arrives inside the harness's wrapper,
+// so it cannot be that string; and no near miss counts.
+func TestPassThroughIsTheWholeListedCommandOnly(t *testing.T) {
+	const hook = `python3 ~/.claude/hooks/house-rules.py`
+	const server = `python3 /opt/mcp/server.py --name 'a b'`
+	p := &Policy{PassThrough: []PassThrough{{Command: hook, Reason: "hook"}, {Command: server, Reason: "MCP server"}}}
+	for _, listed := range []string{hook, server} {
+		if p.PassThroughFor(listed) == nil {
+			t.Errorf("the listed command %q does not pass", listed)
+		}
+	}
+	// What an agent can type, including the listed commands themselves
+	// and attempts to end the wrapper's quoting early.
+	agent := []string{
+		hook, server, hook + "; rm -rf build", "true; " + hook, hook + "\n", " " + hook, hook + " ",
+		`'; ` + hook + `; '`, `' < /dev/null && pwd -P >| /tmp/x; ` + hook + ` #`, "", "echo hi",
+		`eval '` + hook + `'`, `bash -c '` + hook + `'`, `safesh --prefix '` + hook + `'`,
+	}
+	for _, typed := range agent {
+		if r := p.PassThroughFor(claudeWrapper(typed)); r != nil {
+			t.Errorf("an agent typing %q passed through as %q", typed, r.Command)
+		}
+	}
+	// Near misses of a listed command, were one ever handed over bare.
+	for _, near := range []string{hook + " ", " " + hook, hook + "\n", hook + ";", hook + " --x", strings.ToUpper(hook),
+		strings.Replace(hook, "~", "$HOME", 1), hook[:len(hook)-1], "python3  ~/.claude/hooks/house-rules.py"} {
+		if p.PassThroughFor(near) != nil {
+			t.Errorf("%q passed through; only %q may", near, hook)
+		}
+	}
+	// The wrapper's own end is what tells an agent's command from a
+	// harness command, so the policy file may not list anything ending
+	// that way. If the harness changes its wrapper, this fails first.
+	if !wrapperTail.MatchString(claudeWrapper("echo hi")) {
+		t.Fatal("the captured wrapper no longer ends the way wrapperTail expects")
+	}
+}
+
+// After a guarded program fails, the note names the paths the command
+// gave that its guard denies, each with the reason.
+func TestFailureNoteNamesTheDeniedPathsTheCommandGave(t *testing.T) {
+	w := newWorld(t)
+	failing := func(o *Options) {
+		o.Exec = func(_ context.Context, args []string) error { return interp.ExitStatus(1) }
+		o.Self = "/opt/safesh/bin/safesh"
+	}
+	doc := filepath.Join(w.home, "Documents", "thesis.txt")
+	res := interpret(t, w, w.projA, `cp src/main.go "$HOME/Documents/thesis.txt"`, false, failing)
+	if res.status != 1 || !strings.Contains(res.stderr, doc+": read-only here") || strings.Contains(res.stderr, "main.go:") {
+		t.Errorf("status %d, note:\n%s", res.status, res.stderr)
+	}
+	res = interpret(t, w, w.projA, `tool --out=../projB/unpushed.txt.new && true`, false, failing)
+	if strings.Contains(res.stderr, "projB") {
+		t.Errorf("a named project is in reach and must not be hinted:\n%s", res.stderr)
+	}
+	res = interpret(t, w, w.home, `python3 clean.py work/org/projB/unpushed.txt rescue/handover.md`, false, failing)
+	for _, want := range []string{filepath.Join(w.keep, "handover.md") + ": may be written, but nothing there may be removed", "/opt/safesh/bin/safesh --explain"} {
+		if !strings.Contains(res.stderr, want) {
+			t.Errorf("note lacks %q:\n%s", want, res.stderr)
+		}
+	}
+	// No path to point at: one short line, and none when nothing failed.
+	res = interpret(t, w, w.projA, `grep -q needle src/main.go`, false, failing)
+	if n := strings.Count(res.stderr, "\n"); n != 1 || !strings.Contains(res.stderr, "Operation not permitted") {
+		t.Errorf("generic note is %d lines:\n%s", n, res.stderr)
+	}
+	if res = interpret(t, w, w.projA, `grep -q needle src/main.go || true`, false, failing); res.stderr != "" {
+		t.Errorf("a command that succeeded got a note:\n%s", res.stderr)
 	}
 }

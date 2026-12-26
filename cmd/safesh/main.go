@@ -10,6 +10,8 @@
 //	safesh                              read the script from standard input
 //	safesh --prefix 'command'           the form of CLAUDE_CODE_SHELL_PREFIX
 //	safesh --explain                    what the policy allows from here
+//	safesh --check                      read the policy file and report faults
+//	safesh --default-policy             print the built-in policy file
 package main
 
 import (
@@ -27,13 +29,49 @@ import (
 
 var version = "prototype"
 
+// policyFile replaces the owner's policy file in a build made for a
+// test (-ldflags "-X main.policyFile=/path"). It is fixed when the
+// binary is built. No flag and no variable does the same at run time,
+// because an agent's command can set both.
+var policyFile string
+
+// passThrough replaces this process with the system shell running a
+// harness command. A test replaces it.
+var passThrough = func(command string) error {
+	return syscall.Exec("/bin/bash", []string{"bash", "-c", command}, os.Environ())
+}
+
+// runShell interprets a command. A test replaces it.
+var runShell = safesh.Run
+
 func main() { os.Exit(run(os.Args)) }
 
 func run(argv []string) int {
-	home, err := os.UserHomeDir()
+	args := argv[1:]
+	// Set by safesh itself when a command starts a shell; see NestedFlag.
+	nested := len(args) > 0 && args[0] == safesh.NestedFlag
+	if nested {
+		args = args[1:]
+	}
+	if len(args) == 1 && args[0] == "--default-policy" {
+		os.Stdout.Write(safesh.DefaultPolicyYAML)
+		return 0
+	}
+	home, err := safesh.AccountHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "safesh: no home folder:", err)
 		return 2
+	}
+	path := filepath.Join(home, safesh.PolicyFileName)
+	if policyFile != "" {
+		path = policyFile
+	}
+	policy, err := safesh.LoadPolicy(path, home)
+	if err != nil {
+		// No policy, no shell: a weaker one is never put in its place.
+		fmt.Fprintf(os.Stderr, "safesh: REFUSED, nothing was run: the owner's policy file cannot be used.\n"+
+			"  %v\n  Every command will fail this way until the owner fixes the file. Do not retry; tell the owner.\n", err)
+		return safesh.RefusedStatus
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -42,21 +80,16 @@ func run(argv []string) int {
 	}
 	self, _ := os.Executable()
 	o := safesh.Options{
-		Policy: safesh.DefaultPolicy(home),
+		Policy: policy,
 		Dir:    dir, Env: os.Environ(),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Self:      self,
 		Inherited: safesh.InsideGuard(),
-		// Outside every folder a guarded program can write.
-		Log: &safesh.Log{Path: filepath.Join(home, "Library", "Logs", "safesh", "safesh.jsonl")},
-	}
-	if p := os.Getenv("SAFESH_LOG"); p != "" {
-		o.Log.Path = p // prototype only: lets a test keep its log in its own folder
+		Log:       &safesh.Log{Path: policy.LogPath},
 	}
 
 	var src string
 	haveSrc := false
-	args := argv[1:]
 	if filepath.Base(argv[0]) == "safesh-prefix" {
 		args = append([]string{"--prefix"}, args...)
 	}
@@ -65,10 +98,15 @@ func run(argv []string) int {
 		switch {
 		case a == "--version":
 			fmt.Println("safesh", version)
+			if policyFile != "" {
+				fmt.Println("TEST BUILD: policy file fixed at", policyFile)
+			}
 			return 0
 		case a == "--explain":
 			fmt.Print(o.Policy.Explain(dir))
 			return 0
+		case a == "--check":
+			return check(policy, self, o.Inherited)
 		case a == "--prefix":
 			// Claude Code hands its whole wrapped command as one word.
 			if len(args) != 2 {
@@ -76,6 +114,16 @@ func run(argv []string) int {
 				return 2
 			}
 			src, haveSrc, args = args[1], true, nil
+			// A harness command the owner listed, whole. Never for a
+			// shell a command started: see safesh.NestedFlag.
+			if rule := policy.PassThroughFor(src); rule != nil && !nested {
+				o.Log.Append(safesh.Event{Kind: "passthrough", Dir: dir, Command: src, Why: rule.Reason})
+				if err := passThrough(src); err != nil {
+					fmt.Fprintln(os.Stderr, "safesh: could not start /bin/bash for a pass-through command:", err)
+					return 127
+				}
+				return 0 // only a test's stand-in returns
+			}
 		case a == "--login", a == "--noprofile", a == "--norc", a == "--posix":
 			args = args[1:]
 		case a == "-o" || a == "+o":
@@ -132,5 +180,26 @@ script:
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	return safesh.Run(ctx, src, o)
+	return runShell(ctx, src, o)
+}
+
+// check reports the policy in force and what is doubtful about it. The
+// policy has loaded, so the faults that stop safesh are already ruled
+// out; what is left is for the owner to weigh.
+func check(policy *safesh.Policy, self string, inherited bool) int {
+	fmt.Printf("policy:       %s\nlog:          %s\nsafesh:       %s\n", policy.Source, policy.LogPath, self)
+	fmt.Printf("pass-through: %d command(s)\nunguarded:    %d program rule(s), %d project command(s)\n",
+		len(policy.PassThrough), len(policy.Unguarded), len(policy.Commands))
+	if inherited {
+		fmt.Println("note: this check ran inside a sandbox; programs would inherit that one and get no guard of safesh's own")
+	}
+	warnings := policy.Check(self)
+	for _, w := range warnings {
+		fmt.Println("warning:", w)
+	}
+	if len(warnings) > 0 {
+		return 1
+	}
+	fmt.Println("ok")
+	return 0
 }

@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -67,7 +69,15 @@ type shell struct {
 	started  atomic.Int64
 	failed   atomic.Bool // a guarded program exited non-zero
 	refusals atomic.Int64
+
+	mu    sync.Mutex
+	hints []string // paths a failed program named that its guard denies
 }
+
+// NestedFlag is the first argument safesh gives itself when a command
+// starts a shell. A nested safesh never passes a command through: only
+// the harness's own start, which no command line can produce, does.
+const NestedFlag = "--nested"
 
 var zshSplit = regexp.MustCompile(`\$\{=([A-Za-z_][A-Za-z0-9_]*)\}`)
 
@@ -89,11 +99,73 @@ func Run(ctx context.Context, src string, o Options) int {
 	o.Log.Append(Event{Kind: "run", Dir: o.Dir, Command: src, Exit: &status, Millis: &ms,
 		Started: int(s.started.Load()), Harness: harness(o.Env)})
 	if status != 0 && s.failed.Load() && s.refusals.Load() == 0 && !o.Quiet && !o.Inherited {
-		fmt.Fprint(o.Stderr, "safesh: note: programs here run under a write guard. If the failure above is "+
-			"\"Operation not permitted\" on a write, removal or rename, the path is outside this command's reach "+
-			"(see `safesh --explain`); sudo, chmod and retries cannot change that.\n")
+		fmt.Fprint(o.Stderr, s.failureNote())
 	}
 	return status
+}
+
+// failureNote is the line added after a guarded program fails. The
+// kernel does not say which call it denied, and on this macOS a profile
+// applied by sandbox-exec leaves nothing in the system log either, so
+// the note names the paths the command itself gave that its guard
+// denies. It is a likely cause, said as one, not a finding.
+func (s *shell) failureNote() string {
+	explain := "safesh --explain"
+	if s.o.Self != "" {
+		explain = s.o.Self + " --explain"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.hints) == 0 {
+		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove.\n"
+	}
+	var b strings.Builder
+	b.WriteString("safesh: note: if that failure is \"Operation not permitted\", the likely cause is a path this command named:\n")
+	for _, h := range s.hints {
+		b.WriteString("  " + h + "\n")
+	}
+	b.WriteString("  This is the write guard; sudo, chmod and retries cannot change it. See `" + explain + "`.\n")
+	return b.String()
+}
+
+// hint records, for a guarded program that failed, each path it was
+// given that its guard denies writing or removing. It costs a few
+// string comparisons and nothing unless a program fails.
+func (s *shell) hint(dir string, args, scope []string) {
+	pol := s.o.Policy
+	for _, a := range args[min(1, len(args)):] {
+		if _, v, ok := strings.Cut(a, "="); ok && strings.HasPrefix(a, "-") {
+			a = v
+		}
+		if a == "" || strings.HasPrefix(a, "-") || len(a) > 1024 || !strings.Contains(a, "/") && !present(filepath.Join(dir, a)) {
+			continue
+		}
+		path := absPath(dir, a)
+		var h string
+		_, kept := anyWithin(pol.kept(), path)
+		_, project := anyWithin(pol.Projects, path)
+		_, inScope := anyWithin(scope, path)
+		switch {
+		case !pol.writable(path):
+			h = path + ": read-only here (outside the folders commands may write)"
+		case kept:
+			h = path + ": may be written, but nothing there may be removed, renamed or replaced"
+		case project && !inScope:
+			h = path + ": in a project this command neither runs in nor names, so nothing there may be removed or renamed (a save that renames a temporary file into place counts)"
+		default:
+			continue
+		}
+		s.mu.Lock()
+		if len(s.hints) < 4 && !slices.Contains(s.hints, h) {
+			s.hints = append(s.hints, h)
+		}
+		s.mu.Unlock()
+	}
+}
+
+func present(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 func (s *shell) run(ctx context.Context, src string) int {
@@ -233,27 +305,45 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 			path = args[0]
 		}
 		s.started.Add(1)
-		real := unwrap(args)
 		switch {
-		case shells[filepath.Base(path)] && s.o.Self != "":
+		case s.o.Self != "" && (shells[filepath.Base(path)] || realPath(path) == realPath(s.o.Self)):
 			// The nested shell is this interpreter again. It is not put
-			// in the guard itself; it guards what it starts.
-			return next(ctx, append([]string{s.o.Self}, args[1:]...))
+			// in the guard itself; it guards what it starts. That holds
+			// for safesh called by its own name too.
+			return next(ctx, append([]string{s.o.Self, NestedFlag}, args[1:]...))
 		case s.o.Inherited:
 			return next(ctx, append([]string{path}, args[1:]...))
 		}
-		if len(real) > 0 {
-			if u := pol.unguarded(real[0], real[1:]); u != nil {
-				s.o.Log.Append(Event{Kind: "unguarded", Dir: hc.Dir, Command: s.command, Argv: args,
-					Why: u.Reason, Harness: harness(s.o.Env)})
-				return next(ctx, append([]string{path}, args[1:]...))
+		unguarded := func(why string) error {
+			s.o.Log.Append(Event{Kind: "unguarded", Dir: hc.Dir, Command: s.command, Argv: args,
+				Why: why, Harness: harness(s.o.Env)})
+			return next(ctx, append([]string{path}, args[1:]...))
+		}
+		// A self-sandboxing program is known by its file. Behind a
+		// wrapper (env, nice) the program is looked up the way the
+		// wrapper will, and started by the path that was judged.
+		if real := unwrap(args); len(real) > 0 {
+			program := path
+			if at := len(args) - len(real); at > 0 {
+				if program, err = interp.LookPathDir(hc.Dir, hc.Env, real[0]); err == nil {
+					args = slices.Concat(args[:at], []string{program}, real[1:])
+				}
+			}
+			if err == nil {
+				if u := pol.unguarded(realPath(program), real[1:]); u != nil {
+					return unguarded(u.Reason)
+				}
 			}
 		}
-		profile := pol.Profile(pol.RemoveScope(hc.Dir, args))
-		guarded := append([]string{SandboxExec, "-p", profile, path}, args[1:]...)
+		if c := pol.unguardedCommand(hc.Dir, args); c != nil {
+			return unguarded(c.Reason)
+		}
+		scope := pol.RemoveScope(hc.Dir, args)
+		guarded := append([]string{SandboxExec, "-p", pol.Profile(scope), path}, args[1:]...)
 		err = next(ctx, guarded)
 		if err != nil {
 			s.failed.Store(true)
+			s.hint(hc.Dir, args, scope)
 		}
 		return err
 	}
@@ -301,18 +391,32 @@ func (p *Policy) Explain(dir string) string {
 	b.WriteString("safesh runs this command line itself and starts each program inside a kernel write guard.\n")
 	b.WriteString("Reading, the network and running programs are not restricted. Writing is:\n\n")
 	list("Write, remove and rename freely (temporary folders, tool state, caches):", append(append([]string{}, p.Temp...), p.State...))
-	list("\nWrite anywhere inside; remove and rename only inside the project the command runs in or names:", p.Projects)
+	list("\nWrite anywhere inside; remove and rename only inside the project the command runs in or names\n(this rule wins where one of these lies inside a folder above):", p.Projects)
 	if scope := p.RemoveScope(dir, nil); len(scope) > 0 {
 		list("\nFrom this folder, that project is:", scope)
 	} else {
 		b.WriteString("\nThis folder is in no project, so a program started here can remove nothing in the project folders\nunless the command names the project.\n")
 	}
+	if len(p.Keep) > 0 {
+		list("\nWrite, but never remove, rename or replace anything inside:", p.Keep)
+	}
+	if len(p.NeverRemove) > 0 {
+		list("\nNever removed or renamed, with everything inside:", p.NeverRemove)
+	}
 	b.WriteString("\nEverything else, including the rest of the home folder, is read-only.\n")
-	b.WriteString("Never removable: the disk root, the home folder, the folders above, a folder holding several\nrepositories, a repository's main checkout.\n")
+	b.WriteString("Never removable: the disk root, the home folder, the folders above, each folder listed here, a\nfolder holding several repositories, a repository's main checkout.\n")
 	b.WriteString("\nPrograms that start their own sandbox run outside the kernel guard, logged:\n")
 	for _, u := range p.Unguarded {
 		fmt.Fprintf(&b, "  %s %s (%s)\n", u.Program, strings.Join(u.Args, " "), u.Reason)
 	}
+	for _, c := range p.Commands {
+		more := ""
+		if c.MoreArgs {
+			more = " …"
+		}
+		fmt.Fprintf(&b, "  in %s and its worktrees: %s%s (%s)\n", c.Project, strings.Join(c.Argv, " "), more, c.Reason)
+	}
+	fmt.Fprintf(&b, "\nPolicy: %s. Only the owner changes it.\n", p.Source)
 	b.WriteString("\nA refusal is a fixed rule. Do not retry, respell or reach for sudo: tell the owner what you need.\n")
 	return b.String()
 }

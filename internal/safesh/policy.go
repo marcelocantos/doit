@@ -17,10 +17,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
 
-// Policy says where a command may write and remove.
+// Policy says where a command may write and remove. It comes from the
+// owner's policy file (see LoadPolicy); nothing in it is taken from the
+// environment or the command line, which an agent's command can set.
 //
 // Every path is absolute with symbolic links resolved, because the
 // kernel compares real paths.
@@ -32,21 +36,38 @@ type Policy struct {
 	// worktrees). A command may write anywhere inside them, but remove
 	// or rename only inside the project it runs in or names.
 	Projects []string
-	// State holds tool state and caches: recoverable by reinstalling or
-	// rebuilding. Writes and removals are allowed.
+	// State holds tool state and caches. Writes and removals are allowed.
 	State []string
 	// Temp holds temporary folders. Writes and removals are allowed.
 	Temp []string
+	// Keep holds folders a command may write in, and where nothing may
+	// be removed or renamed.
+	Keep []string
+	// NeverRemove lists paths that may not be removed or renamed, with
+	// everything inside them and every folder above them, whatever the
+	// other lists say. It grants no write.
+	NeverRemove []string
 	// Unguarded names programs that start their own sandbox, which the
 	// kernel refuses inside another one. They run without the kernel
 	// guard; the interpreter's own checks still apply and each start is
 	// logged.
 	Unguarded []Unguarded
+	// Commands are single commands, each in one project, that run
+	// without the kernel guard for the same reason.
+	Commands []UnguardedCommand
+	// PassThrough lists the harness's own commands (hooks, MCP servers),
+	// which the system shell runs as they are. See PassThroughFor.
+	PassThrough []PassThrough
+	// LogPath is where events are appended.
+	LogPath string
+	// Source says where the policy came from, for --explain and --check.
+	Source string
 }
 
 // Unguarded is one program allowed to run outside the kernel guard.
 type Unguarded struct {
-	// Program is a base name ("swift") or an absolute path.
+	// Program is the absolute path of the program file, with symbolic
+	// links resolved. A name is not enough: any file can be given a name.
 	Program string
 	// Args, when set, must be the leading arguments ("build").
 	Args []string
@@ -54,48 +75,43 @@ type Unguarded struct {
 	Reason string
 }
 
-// DefaultPolicy is the policy for home, before any owner configuration.
-// The folder lists follow the phase 1 home-guard prototype.
-func DefaultPolicy(home string) *Policy {
-	h := func(rel ...string) []string {
-		out := make([]string, len(rel))
-		for i, r := range rel {
-			out[i] = filepath.Join(home, r)
-		}
-		return out
-	}
-	p := &Policy{
-		Home:     home,
-		Projects: append(h("work", "worktrees", "think"), "/Volumes/Storage/worktrees"),
-		State: append(h(".t3", ".claude", ".claude_canticode", ".codex", ".local", ".cache",
-			"go", ".npm", ".cargo", ".swiftpm", ".gradle", ".android",
-			"Library/Caches", "Library/Developer"),
-			"/opt/homebrew"),
-		Temp: []string{"/tmp", "/var/folders", "/var/tmp"},
-		Unguarded: []Unguarded{
-			{Program: "swift", Args: []string{"build"}, Reason: "SwiftPM starts its own sandbox"},
-			{Program: "swift", Args: []string{"test"}, Reason: "SwiftPM starts its own sandbox"},
-			{Program: "swift", Args: []string{"run"}, Reason: "SwiftPM starts its own sandbox"},
-			{Program: "swift", Args: []string{"package"}, Reason: "SwiftPM starts its own sandbox"},
-			{Program: "sandbox-exec", Reason: "applies its own profile"},
-			{Program: "writ", Reason: "compiles and applies its own profile"},
-			{Program: "codex", Reason: "sandboxes the commands it runs"},
-		},
-	}
-	if t := os.Getenv("TMPDIR"); t != "" {
-		p.Temp = append(p.Temp, t)
-	}
-	p.Resolve()
-	return p
+// UnguardedCommand is one command, in one project, allowed to run
+// outside the kernel guard: a make target that starts its own sandbox.
+type UnguardedCommand struct {
+	// Project is the project's main checkout. The rule holds there and
+	// in its worktrees, and nowhere else.
+	Project string
+	// Argv is the command, word for word after expansion.
+	Argv []string
+	// MoreArgs lets further words follow Argv. Without it the command
+	// must be exactly Argv.
+	MoreArgs bool
+	// Reason is logged with every use.
+	Reason string
+}
+
+// PassThrough is one harness command, compared whole.
+type PassThrough struct {
+	Command string
+	Reason  string
 }
 
 // Resolve replaces every folder in the policy by its real path.
 func (p *Policy) Resolve() {
 	p.Home = realPath(p.Home)
-	for _, list := range [][]string{p.Projects, p.State, p.Temp} {
+	for _, list := range [][]string{p.Projects, p.State, p.Temp, p.Keep, p.NeverRemove} {
 		for i := range list {
 			list[i] = realPath(list[i])
 		}
+	}
+	for i := range p.Unguarded {
+		p.Unguarded[i].Program = realPath(p.Unguarded[i].Program)
+	}
+	for i := range p.Commands {
+		p.Commands[i].Project = realPath(p.Commands[i].Project)
+	}
+	if p.LogPath != "" {
+		p.LogPath = realPath(p.LogPath)
 	}
 }
 
@@ -158,7 +174,13 @@ func anyWithin(roots []string, path string) (string, bool) {
 func (p *Policy) roots() []string {
 	out := append([]string{}, p.Projects...)
 	out = append(out, p.State...)
-	return append(out, p.Temp...)
+	out = append(out, p.Temp...)
+	return append(out, p.Keep...)
+}
+
+// kept lists the paths where nothing may be removed or renamed.
+func (p *Policy) kept() []string {
+	return append(append([]string{}, p.Keep...), p.NeverRemove...)
 }
 
 // writable reports whether the policy lets a command write path.
@@ -260,6 +282,15 @@ func (p *Policy) CheckRemoveUnder(path string) *Refusal {
 			return ref(emptyVar+"It is "+r+", or a folder above it, which holds many projects or all of a tool's state.", name)
 		}
 	}
+	for _, k := range p.kept() {
+		if within(k, path) {
+			return ref("It is in "+k+", where the owner allows nothing to be removed or renamed.",
+				"Leave it. If it is in a folder you may write, write a new file beside it instead of replacing it.")
+		}
+		if within(path, k) {
+			return ref("It holds "+k+", where the owner allows nothing to be removed or renamed.", name)
+		}
+	}
 	if !p.writable(path) {
 		return ref("It is outside the folders agents may change (projects, temporary folders, caches).",
 			"Work inside a project or a temporary folder. For anything else in the home folder, ask the owner.")
@@ -294,6 +325,7 @@ var wrappers = map[string]string{
 	"sudo": "-u -g -h -p -C -D -R -T -U", "env": "-u -C -S -P", "nice": "-n", "nohup": "", "time": "",
 	"command": "", "exec": "-a", "caffeinate": "-t -w", "timeout": "-s -k", "gtimeout": "-s -k",
 	"ionice": "-c -n -p", "stdbuf": "-i -o -e", "xcrun": "--sdk --toolchain",
+	"sandbox-exec": "-f -n -p -D",
 }
 
 // unwrap drops leading wrappers, their options and assignments, to find
@@ -459,24 +491,79 @@ func gitDirs(root string) []string {
 	return out
 }
 
-// unguarded returns the rule that lets program run outside the kernel
-// guard, or nil.
-func (p *Policy) unguarded(program string, args []string) *Unguarded {
+// unguarded returns the rule that lets the program file at path, which
+// is absolute with symbolic links resolved, run outside the kernel
+// guard, or nil. The file is compared, not the name it was called by.
+func (p *Policy) unguarded(path string, args []string) *Unguarded {
 	for i := range p.Unguarded {
 		u := &p.Unguarded[i]
-		if u.Program != program && u.Program != filepath.Base(program) {
+		if u.Program != path || len(args) < len(u.Args) {
 			continue
 		}
-		if len(args) < len(u.Args) {
-			continue
-		}
-		match := true
-		for j, a := range u.Args {
-			match = match && args[j] == a
-		}
-		if match {
+		if slices.Equal(args[:len(u.Args)], u.Args) {
 			return u
 		}
 	}
 	return nil
 }
+
+// mainCheckout returns the main checkout of the project at root: root
+// itself, or for a worktree the repository its git folder belongs to.
+func mainCheckout(root string) string {
+	for _, dir := range gitDirs(root) {
+		if filepath.Base(dir) == ".git" {
+			return filepath.Dir(dir)
+		}
+	}
+	return root
+}
+
+// unguardedCommand returns the rule that lets args, started in dir, run
+// outside the kernel guard, or nil. dir must be in the rule's project
+// (its main checkout or one of its worktrees) and args must be the
+// rule's words.
+func (p *Policy) unguardedCommand(dir string, args []string) *UnguardedCommand {
+	if len(p.Commands) == 0 {
+		return nil
+	}
+	root := p.ProjectRoot(realPath(dir))
+	if root == "" {
+		return nil
+	}
+	project := mainCheckout(root)
+	for i := range p.Commands {
+		c := &p.Commands[i]
+		if c.Project != project || len(args) < len(c.Argv) || len(args) > len(c.Argv) && !c.MoreArgs {
+			continue
+		}
+		if slices.Equal(args[:len(c.Argv)], c.Argv) {
+			return c
+		}
+	}
+	return nil
+}
+
+// PassThroughFor returns the rule for a harness command, or nil.
+//
+// command is everything the harness handed safesh, as one string, and it
+// must equal a listed command byte for byte. There is no pattern, no
+// trimming and no prefix match, so the only text that can run this way
+// is text the owner wrote in the policy file. An agent's command reaches
+// safesh inside the harness's wrapper (see wrapperTail), which no listed
+// command may look like; and if a harness ever handed an agent's command
+// over bare, a match would still mean the agent typed exactly the
+// owner's command and nothing else.
+func (p *Policy) PassThroughFor(command string) *PassThrough {
+	for i := range p.PassThrough {
+		if p.PassThrough[i].Command == command {
+			return &p.PassThrough[i]
+		}
+	}
+	return nil
+}
+
+// wrapperTail matches the end of the wrapper Claude Code puts around an
+// agent's command: "… && eval '<command>' < /dev/null && pwd -P >| <file>".
+// The policy file may not list a pass-through command that ends this
+// way, so no wrapped command can equal a listed one.
+var wrapperTail = regexp.MustCompile(`pwd -P >\|? ?\S+\s*$`)
