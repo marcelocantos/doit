@@ -25,11 +25,22 @@ deny check; this is the fence).
 
 ## Policy
 
-The policy is one owner file, `~/.config/safesh/policy.yaml`. Without
-one safesh uses the default built into the binary
-(`internal/safesh/default_policy.yaml`; `safesh --default-policy` prints
-it), which holds the values below. The file names folders and commands;
-nothing in it is a pattern. All paths are compared as real paths.
+The owner has two files, both YAML:
+
+- **The folder list**, `~/.config/writ/folders.yaml`: where a sandboxed
+  command may write and remove. It is meant to be the one source for
+  every sandbox on the machine (see "One folder list" below), so it
+  lives with writ, the profile compiler, and holds nothing of safesh's
+  own.
+- **The safesh policy**, `~/.config/safesh/policy.yaml`: what runs
+  outside the kernel guard (`unguarded_programs`, `unguarded_commands`,
+  `passthrough`) and the `log` path.
+
+Without a file safesh uses the default built into the binary
+(`internal/safesh/default_folders.yaml` and `default_policy.yaml`;
+`safesh --default-folders` and `--default-policy` print them). The
+folder list's defaults are below. The files name folders and commands;
+nothing in them is a pattern. All paths are compared as real paths.
 
 | Key | Default | Write | Remove and rename |
 |---|---|---|---|
@@ -38,10 +49,12 @@ nothing in it is a pattern. All paths are compared as real paths.
 | `projects` | `~/work`, `~/worktrees`, `~/think`, `/Volumes/Storage/worktrees`, `~/.t3/worktrees`, `~/.codex/worktrees` | yes | only inside the project the command runs in or names |
 | `write_no_remove` | `~/.t3-rescue`, `~/Library/LaunchAgents` | yes | never |
 | `never_remove` | empty | (as the folder it is in) | never, with everything inside and every folder above |
-| everything else | rest of home, `/Applications`, other volumes | no | no |
+| everything else | `~/.config`, `~/.ssh`, dotfiles in the home folder, `~/Library/CloudStorage` (Google Drive), the rest of home, `/Applications`, other volumes | no, without a grant | no |
 
-A projects folder inside a state folder keeps the projects rule
-(`~/.t3/worktrees` inside `~/.t3`).
+"Caches" in the state row are `~/.cache`, `~/Library/Caches`, `~/go`,
+`~/.npm`, `~/.cargo`, `~/.swiftpm`, `~/.gradle`, `~/.android` and
+`~/Library/Developer`. A projects folder inside a state folder keeps the
+projects rule (`~/.t3/worktrees` inside `~/.t3`).
 
 "The project" is the nearest folder with a `.git` entry at or above the
 working folder, plus each project an argument names, plus a worktree's
@@ -60,30 +73,110 @@ worktree may be removed). The interpreter knows `rm`, `rmdir`, `unlink`,
 `sudo`, `env`, `nice`, `timeout`, `command`, `sandbox-exec` and similar
 wrappers. Any other program is the kernel's job.
 
-### A file no guarded program can write
+### Files no guarded program can write
 
-- The path is fixed: `.config/safesh/policy.yaml` under the account's
-  home folder, which is read from the user database, not from `$HOME`.
-  No environment variable and no flag moves it, because an agent's
-  command can set both and a nested shell would obey them.
-- The file must lie outside every folder it lets commands write. So the
-  kernel guard denies every guarded program the write, and the
-  interpreter refuses a redirection or `mv` onto it.
-- The file and its folder must not be writable by group or others, and
+- The paths are fixed, under the account's home folder, which is read
+  from the user database, not from `$HOME`. No environment variable and
+  no flag moves them, because an agent's command can set both and a
+  nested shell would obey them.
+- Each file must lie outside every folder the folder list lets commands
+  write. So the kernel guard denies every guarded program the write, and
+  the interpreter refuses a redirection or `mv` onto it.
+- Each file and its folder must not be writable by group or others, and
   must belong to this account or to root.
 - A file that is there and faulty (does not parse, unknown key, relative
   path, a writable folder that is or holds the home folder, a program
   given by name, a log inside a writable folder) stops safesh: every
   command exits 126 with the reason. A weaker policy is never put in
   its place. Only a file that does not exist means the default.
-- `safesh --check` reads the policy in force and warns about what the
+- `safesh --check` reads the files in force and warns about what the
   loader allows but the owner should know: a safesh binary or an
-  unguarded program inside a writable folder.
+  unguarded program inside a writable folder, a grant it left out.
 
 What this does not cover: the harness's own file tools (Claude Code's
-Edit and Write) are not programs safesh starts. Keep them off the file
-with deny rules in Claude's settings, or have root own the file and its
-folder; see the trial steps.
+Edit and Write) are not programs safesh starts. Keep them off
+`~/.config/safesh` and `~/.config/writ` with deny rules in Claude's
+settings, or have root own those folders; see the trial steps.
+
+### Grants: a logged opening the agent cannot take
+
+Editing something outside the folder list (a dotfile, `~/.ssh`,
+`~/.config/gh`, a Google Drive folder) needs a grant: one path, for at
+most 24 hours, with a reason and the name of who gave it.
+
+```sh
+safesh --grant --path ~/.zshrc --minutes 30 --reason "add a PATH entry" --by owner
+safesh --grant --path ~/.ssh --minutes 15 --reason "rotate the deploy key" --by overseer --remove
+safesh --grants
+safesh --revoke --path ~/.zshrc
+```
+
+How it is granted: the owner, or the Overseer, runs `safesh --grant` in
+a shell that is not under safesh. That writes one file in
+`~/.config/safesh/grants/` and one `grant` line in the log. From then
+until its time, every safesh on the machine treats the path as a
+`write_no_remove` folder, or with `--remove` as a state folder (what is
+inside may be removed; the path itself never). Each `run` line in the
+log lists the granted paths in force, and `safesh --explain` shows
+them. A grant runs out by the clock; nothing has to clean it up.
+
+How an agent asks: a refused write tells it to say which path, for how
+long and why. The worker reports that to the Overseer, who decides.
+
+Why an agent cannot take one:
+
+- `safesh --grant` typed in a command is a shell that a command started.
+  It carries `--nested` and is refused (exit 126, logged as `refused`).
+- A copy of the binary, or any other program, runs inside the kernel
+  guard. safesh sees it is inside one and refuses, and the kernel denies
+  the write to the grants folder in any case: the folder lies outside
+  every writable folder, and no grant may open it, the policy folder,
+  the folder list's folder or the log.
+- A grant file with a fault (unknown key, more than 24 hours ahead, the
+  home folder or above, no reason or giver, open to other accounts) is
+  left out, never read generously. `safesh --check` lists it.
+
+Seen for real with a test build: a command asking for its own grant, and
+a copy of the binary doing the same, both got 126 and wrote nothing; an
+outside grant let `touch` create a file in a canary folder and still
+refused its removal; after `--revoke` the write failed again.
+
+What it trusts: whoever can write `~/.config/safesh/grants` can grant.
+That is every process not under safesh, and Claude Code's Edit and Write
+tools unless the deny rules above are in place. A single-file grant
+allows writing the file in place; an editor that saves by renaming a
+temporary file over it needs the folder.
+
+### One folder list
+
+The plan is one source for the folder lists behind safesh's profiles,
+writ's profiles and Jevons `scripts/sandbox.py`, so the three cannot
+drift. The source is `~/.config/writ/folders.yaml`: a version and five
+flat lists of paths, kept simple enough to read line by line from
+Python's standard library.
+
+Done: safesh reads it and takes no folder from anywhere else (a folder
+key in `policy.yaml` is an unknown key, which stops safesh).
+
+Not done, and not small:
+
+1. **writ** has no write-only mode yet (its target T15): every writ
+   profile is deny-default with a filtered environment and a deny-all
+   network. When T15 is built, its write set should be read from this
+   file, and the schema and a reader should move into the writ
+   repository, which then owns the format. Until then safesh generates
+   its own profile from the file.
+2. **Jevons `scripts/sandbox.py`** has its own lists (the checkout, the
+   build caches, a temporary folder per run). Its cache list should be
+   derived from this file's `state` entries. It is stricter than safesh
+   on purpose (one checkout, no `.git`, no other state), so it would
+   read the file and narrow it, not adopt it whole. That is a change in
+   the Jevons repository with its own gate.
+3. **Codex** (`sandbox_mode = "workspace-write"`): its writable roots
+   generated from the same file.
+
+Until 1 and 2 land, a folder added to one list is not added to the
+others; the file's header says which tools read it.
 
 ## What runs where
 
@@ -218,8 +311,9 @@ jq -r 'select(.event=="run" and (.command|startswith("source ")|not)) | .command
 
 ## The launcher run (27 December 2026)
 
-A test build (`-ldflags "-X main.policyFile=…"`, which fixes the policy
-path in the binary; `--version` says `TEST BUILD`) with a test policy,
+A test build (`-ldflags "-X main.filesRoot=…"`, which fixes the folder
+of the owner's files in the binary; `--version` says `TEST BUILD`) with
+a test policy,
 the launcher, and `claude -p --model haiku` with one hook, one MCP
 server and four Bash commands. From the safesh log:
 
@@ -239,6 +333,9 @@ guarded start, about 8 ms.
 
 ## Enabling the one-worker trial (nothing here is done)
 
+The trial is gated on the security review. These steps are for whoever
+switches it on afterwards.
+
 1. Build and place the three files in a folder no command can write:
 
    ```sh
@@ -249,12 +346,16 @@ guarded start, about 8 ms.
    cp cmd/safesh/claude-safesh ~/.config/safesh/
    ```
 
-2. Write the policy and add what the worker needs:
+2. Write the two owner files and add what the worker needs:
 
    ```sh
+   mkdir -p ~/.config/writ && chmod 700 ~/.config/writ
+   ~/.config/safesh/safesh --default-folders > ~/.config/writ/folders.yaml
    ~/.config/safesh/safesh --default-policy > ~/.config/safesh/policy.yaml
-   chmod 600 ~/.config/safesh/policy.yaml
+   chmod 600 ~/.config/writ/folders.yaml ~/.config/safesh/policy.yaml
    ```
+
+   The folder list needs no change for the trial. In `policy.yaml`:
 
    For a Jevons worker, under `unguarded_commands`, one entry per target
    the worker runs (the targets that use `$(SANDBOX)` fail inside the
@@ -285,12 +386,13 @@ guarded start, about 8 ms.
 3. Check it: `~/.config/safesh/safesh --check` must print `ok`, and
    `~/.config/safesh/safesh --explain` shows the policy from a folder.
 
-4. Keep Claude's own file tools off the policy. Either add
-   `Edit(//Users/marcelo/.config/safesh/**)` and
-   `Write(//Users/marcelo/.config/safesh/**)` to the deny list of the
-   worker account's `settings.json`, or have root own
-   `~/.config/safesh` and what is in it (safesh accepts a root-owned
-   policy; the owner then edits it as root).
+4. Keep Claude's own file tools off the owner's files and the grants.
+   Add to the deny list of the worker account's `settings.json`:
+   `Edit(//Users/marcelo/.config/safesh/**)`,
+   `Write(//Users/marcelo/.config/safesh/**)`,
+   `Edit(//Users/marcelo/.config/writ/**)` and
+   `Write(//Users/marcelo/.config/writ/**)`. (Root owning the two
+   folders also works and is stronger, but then only root can grant.)
 
 5. Add a provider instance in T3 (Settings, or `providerInstances` in
    `~/.t3/userdata/settings.json`), beside the existing ones:
@@ -308,15 +410,32 @@ guarded start, about 8 ms.
    ```
 
 6. Start one worker on that instance. Tell it in its brief: commands run
-   under safesh; a refusal is final; use `set -o pipefail` instead of
-   `$PIPESTATUS` or `$pipestatus`.
+   under safesh; a refusal is final; a path outside its folders needs a
+   grant, asked for from the Overseer with the path, the time and the
+   reason; use `set -o pipefail` instead of `$PIPESTATUS` or
+   `$pipestatus`.
 
-7. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused` and `unguarded`
-   lines, and exit statuses that differ from what the worker expected.
+7. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused`, `unguarded`
+   and `grant` lines, and exit statuses that differ from what the
+   worker expected.
 
-To stop the trial, disable the provider instance; nothing else was
-changed. A launcher that cannot find safesh, or whose policy safesh
-refuses, does not start Claude and says why (exit 126).
+A launcher that cannot find safesh, or whose files safesh refuses, does
+not start Claude and says why (exit 126).
+
+### Rollback
+
+1. Disable or delete the `claudeSafesh` provider instance in T3. New
+   threads then start on the ordinary instances; a thread already
+   running on it keeps safesh until it ends, so stop that worker.
+2. That is the whole rollback: no other setting was changed. Claude's
+   own settings were touched only by the deny rules of step 4, which do
+   no harm left in place.
+3. To remove every trace: delete `~/.config/safesh` and
+   `~/.config/writ/folders.yaml` (the owner, by hand), and keep or
+   delete the log in `~/Library/Logs/safesh`.
+
+If safesh itself breaks mid-trial (every command exits 126 or 127), the
+worker cannot fix it from inside: step 1 is the way out.
 
 ## Compatibility, measured
 

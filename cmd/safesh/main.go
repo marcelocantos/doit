@@ -10,12 +10,18 @@
 //	safesh                              read the script from standard input
 //	safesh --prefix 'command'           the form of CLAUDE_CODE_SHELL_PREFIX
 //	safesh --explain                    what the policy allows from here
-//	safesh --check                      read the policy file and report faults
+//	safesh --check                      read the owner's files and report faults
+//	safesh --default-folders            print the built-in folder list
 //	safesh --default-policy             print the built-in policy file
+//	safesh --grant --path P --minutes N --reason R --by WHO [--remove]
+//	                                    open P for a while (owner or Overseer)
+//	safesh --grants                     list the grants in force
+//	safesh --revoke --path P            take a grant back
 package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -23,17 +29,19 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/marcelocantos/doit/internal/safesh"
 )
 
 var version = "prototype"
 
-// policyFile replaces the owner's policy file in a build made for a
-// test (-ldflags "-X main.policyFile=/path"). It is fixed when the
-// binary is built. No flag and no variable does the same at run time,
-// because an agent's command can set both.
-var policyFile string
+// filesRoot replaces the owner's files in a build made for a test
+// (-ldflags "-X main.filesRoot=/dir", which then holds folders.yaml,
+// policy.yaml and grants/). It is fixed when the binary is built. No
+// flag and no variable does the same at run time, because an agent's
+// command can set both.
+var filesRoot string
 
 // passThrough replaces this process with the system shell running a
 // harness command. A test replaces it.
@@ -57,20 +65,25 @@ func run(argv []string) int {
 		os.Stdout.Write(safesh.DefaultPolicyYAML)
 		return 0
 	}
+	if len(args) == 1 && args[0] == "--default-folders" {
+		os.Stdout.Write(safesh.DefaultFoldersYAML)
+		return 0
+	}
 	home, err := safesh.AccountHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "safesh: no home folder:", err)
 		return 2
 	}
-	path := filepath.Join(home, safesh.PolicyFileName)
-	if policyFile != "" {
-		path = policyFile
+	files := safesh.OwnerFiles(home)
+	if filesRoot != "" {
+		files = safesh.Files{Folders: filepath.Join(filesRoot, "folders.yaml"), Policy: filepath.Join(filesRoot, "policy.yaml"),
+			Grants: filepath.Join(filesRoot, "grants")}
 	}
-	policy, err := safesh.LoadPolicy(path, home)
+	policy, err := safesh.Load(files, home, time.Now())
 	if err != nil {
 		// No policy, no shell: a weaker one is never put in its place.
-		fmt.Fprintf(os.Stderr, "safesh: REFUSED, nothing was run: the owner's policy file cannot be used.\n"+
-			"  %v\n  Every command will fail this way until the owner fixes the file. Do not retry; tell the owner.\n", err)
+		fmt.Fprintf(os.Stderr, "safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
+			"  %v\n  Every command will fail this way until the owner fixes them. Do not retry; tell the owner.\n", err)
 		return safesh.RefusedStatus
 	}
 	dir, err := os.Getwd()
@@ -98,8 +111,8 @@ func run(argv []string) int {
 		switch {
 		case a == "--version":
 			fmt.Println("safesh", version)
-			if policyFile != "" {
-				fmt.Println("TEST BUILD: policy file fixed at", policyFile)
+			if filesRoot != "" {
+				fmt.Println("TEST BUILD: owner files fixed at", filesRoot)
 			}
 			return 0
 		case a == "--explain":
@@ -107,6 +120,20 @@ func run(argv []string) int {
 			return 0
 		case a == "--check":
 			return check(policy, self, o.Inherited)
+		case a == "--grants":
+			return listGrants(policy)
+		case a == "--grant" || a == "--revoke":
+			// An opening is given by the owner or the Overseer at their
+			// own shell. A command safesh is running cannot: a shell it
+			// starts is nested, and anything else it starts is inside
+			// the kernel guard, which denies the grants folder anyway.
+			if nested || o.Inherited {
+				fmt.Fprintln(os.Stderr, "safesh: REFUSED: a grant is given by the owner or the Overseer, not by a command running under safesh.\n"+
+					"  Say which path you need, for how long and why, and wait for it. Do not look for another way.")
+				o.Log.Append(safesh.Event{Kind: "refused", Dir: dir, Argv: argv, Op: "grant", Why: "asked for from under safesh"})
+				return safesh.RefusedStatus
+			}
+			return grant(a == "--revoke", args[1:], files, home, policy, o.Log)
 		case a == "--prefix":
 			// Claude Code hands its whole wrapped command as one word.
 			if len(args) != 2 {
@@ -201,5 +228,77 @@ func check(policy *safesh.Policy, self string, inherited bool) int {
 		return 1
 	}
 	fmt.Println("ok")
+	return 0
+}
+
+func listGrants(policy *safesh.Policy) int {
+	for _, g := range policy.Grants {
+		what := "write"
+		if g.Remove {
+			what = "write and remove"
+		}
+		fmt.Printf("%s  %s  until %s  by %s  (%s)\n", g.Path, what, g.Until.Local().Format(time.RFC3339), g.GrantedBy, g.Reason)
+	}
+	for _, f := range policy.GrantFaults {
+		fmt.Println("ignored:", f)
+	}
+	if len(policy.Grants)+len(policy.GrantFaults) == 0 {
+		fmt.Println("no grants in force")
+	}
+	return 0
+}
+
+// grant gives or takes back a time-limited opening, and logs it.
+func grant(revoke bool, args []string, files safesh.Files, home string, policy *safesh.Policy, log *safesh.Log) int {
+	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
+	path := fs.String("path", "", "the file or folder to open (absolute, or ~/…)")
+	minutes := fs.Int("minutes", 0, "how long, at most 1440")
+	reason := fs.String("reason", "", "why")
+	by := fs.String("by", "", "who gives it: owner or overseer")
+	remove := fs.Bool("remove", false, "also let what is inside be removed and renamed")
+	if err := fs.Parse(args); err != nil || *path == "" || fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage: safesh --grant --path P --minutes N --reason R --by WHO [--remove]\n       safesh --revoke --path P")
+		return 2
+	}
+	real := safesh.OwnerPath(home, *path)
+	if real == "" {
+		fmt.Fprintf(os.Stderr, "safesh: %q is not an absolute path (or one starting with ~/)\n", *path)
+		return 2
+	}
+	if revoke {
+		taken := 0
+		for _, g := range policy.Grants {
+			if g.Path == real {
+				if err := os.Remove(g.File); err != nil {
+					fmt.Fprintln(os.Stderr, "safesh:", err)
+					return 1
+				}
+				log.Append(safesh.Event{Kind: "grant", Op: "revoke", Path: g.Path, Why: g.Reason})
+				fmt.Println("revoked:", g.Path)
+				taken++
+			}
+		}
+		if taken == 0 {
+			fmt.Fprintln(os.Stderr, "safesh: no grant in force for", *path)
+			return 1
+		}
+		return 0
+	}
+	if *reason == "" || *by == "" || *minutes <= 0 {
+		fmt.Fprintln(os.Stderr, "safesh: a grant needs --minutes, --reason and --by")
+		return 2
+	}
+	g, err := safesh.WriteGrant(files, home, time.Now(), real, *remove, time.Duration(*minutes)*time.Minute, *reason, *by)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "safesh:", err)
+		return 1
+	}
+	what := "write"
+	if g.Remove {
+		what = "write and remove"
+	}
+	log.Append(safesh.Event{Kind: "grant", Op: what, Path: g.Path, Why: g.Reason,
+		Command: "by " + g.GrantedBy + " until " + g.Until.Format(time.RFC3339)})
+	fmt.Printf("granted: %s in %s until %s\n", what, g.Path, g.Until.Local().Format(time.RFC3339))
 	return 0
 }

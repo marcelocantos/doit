@@ -1,62 +1,23 @@
-# safesh policy. The owner's copy lives at ~/.config/safesh/policy.yaml;
-# without one, safesh uses this file as built in. `safesh --default-policy`
-# prints it, `safesh --check` reads the one in force and says what is
-# wrong with it, `safesh --explain` says what it allows from a folder.
+# safesh policy: what runs outside the kernel guard, and the log. The
+# owner's copy lives at ~/.config/safesh/policy.yaml; without one, safesh
+# uses this file as built in. `safesh --default-policy` prints it,
+# `safesh --check` reads the files in force and says what is doubtful,
+# `safesh --explain` says what they allow from a folder.
+#
+# Where commands may write and remove is not here: it is the folder list
+# in ~/.config/writ/folders.yaml, the one source every sandbox on this
+# machine is meant to read (`safesh --default-folders` prints the
+# built-in one). A time-limited opening outside it is a grant; see
+# `safesh --grant`.
 #
 # No guarded program can write this file: it must lie outside every
-# folder listed below, and safesh refuses to run anything if it does not,
-# if it does not parse, or if it has a key safesh does not know.
+# folder the folder list opens, and safesh refuses to run anything if it
+# does not, if it does not parse, or if it has a key safesh does not
+# know.
 #
 # Paths are absolute, or start with ~/ for the home folder (taken from
 # the user database, never from $HOME). Nothing here is a pattern.
 version: 1
-
-# Write, remove and rename freely.
-temp:
-  - /tmp
-  - /var/tmp
-  - /var/folders
-
-# Tool state and caches: write, remove and rename freely.
-state:
-  - ~/.t3
-  - ~/.claude
-  - ~/.claude_canticode
-  - ~/.codex
-  - ~/.local
-  - ~/.cache
-  - ~/go
-  - ~/.npm
-  - ~/.cargo
-  - ~/.swiftpm
-  - ~/.gradle
-  - ~/.android
-  - ~/Library/Caches
-  - ~/Library/Developer
-  - /opt/homebrew
-
-# Folders of projects (repositories and worktrees). Write anywhere
-# inside; remove and rename only inside the project the command runs in
-# or names. A projects folder inside a state folder takes this rule.
-projects:
-  - ~/work
-  - ~/worktrees
-  - ~/think
-  - /Volumes/Storage/worktrees
-  - ~/.t3/worktrees
-  - ~/.codex/worktrees
-
-# Write, but never remove or rename anything inside.
-write_no_remove:
-  - ~/.t3-rescue
-  - ~/Library/LaunchAgents
-
-# Never removed or renamed, with everything inside and every folder
-# above, whatever the lists above say. Grants no write. The disk root,
-# the home folder and the folders above it, each folder listed above, a
-# folder holding several repositories and a repository's main checkout
-# are never removable without being listed.
-never_remove: []
 
 # Programs that start their own sandbox, which macOS refuses inside
 # another one. They run outside the kernel guard, logged. `program` is
@@ -98,5 +59,6 @@ unguarded_commands: []
 #     reason: house rules hook
 passthrough: []
 
-# Where events are logged. Must lie outside every folder listed above.
+# Where events are logged. Must lie outside every folder the folder list
+# lets commands write.
 log: ~/Library/Logs/safesh/safesh.jsonl

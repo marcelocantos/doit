@@ -76,7 +76,7 @@ func main() {
 	defer os.Remove(dir)
 	home, err := safesh.AccountHome()
 	check(err)
-	policy, err := safesh.ParsePolicy(safesh.DefaultPolicyYAML, home)
+	policy, err := safesh.Parse(safesh.DefaultFoldersYAML, safesh.DefaultPolicyYAML, home)
 	check(err)
 	null, err := os.Open(os.DevNull)
 	check(err)

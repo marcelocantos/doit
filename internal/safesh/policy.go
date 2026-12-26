@@ -23,7 +23,7 @@ import (
 )
 
 // Policy says where a command may write and remove. It comes from the
-// owner's policy file (see LoadPolicy); nothing in it is taken from the
+// owner's files (see Load); nothing in it is taken from the
 // environment or the command line, which an agent's command can set.
 //
 // Every path is absolute with symbolic links resolved, because the
@@ -58,6 +58,11 @@ type Policy struct {
 	// PassThrough lists the harness's own commands (hooks, MCP servers),
 	// which the system shell runs as they are. See PassThroughFor.
 	PassThrough []PassThrough
+	// Grants are the time-limited openings in force. Each is already in
+	// State or Keep; this is the record of who opened what, for the log
+	// and --explain. GrantFaults lists grant files that were left out.
+	Grants      []Grant
+	GrantFaults []string
 	// LogPath is where events are appended.
 	LogPath string
 	// Source says where the policy came from, for --explain and --check.
@@ -315,7 +320,7 @@ func (p *Policy) CheckWrite(path string) *Refusal {
 	}
 	return &Refusal{Op: "write", Path: path,
 		Why:     "It is outside the folders agents may change (projects, temporary folders, caches).",
-		Instead: "Write inside a project or a temporary folder. For a dotfile or anything else in the home folder, ask the owner.",
+		Instead: "Write inside a project or a temporary folder. For a dotfile or anything else in the home folder, ask the owner or the Overseer for a grant: say which path, for how long and why. No command can give itself one.",
 	}
 }
 

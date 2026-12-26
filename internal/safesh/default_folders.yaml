@@ -1,0 +1,64 @@
+# The folder list: where a sandboxed command may write and remove on
+# this machine. One source for every sandbox that needs it. safesh reads
+# it today; writ (its write-only mode) and Jevons scripts/sandbox.py are
+# to read it too, so the three cannot drift apart.
+#
+# The owner's copy lives at ~/.config/writ/folders.yaml; without one,
+# safesh uses this file as built in (`safesh --default-folders`).
+#
+# Flat on purpose: a version and five lists of paths, so a reader needs
+# no more than a line-by-line parser. Paths are absolute, or start with
+# ~/ for the home folder. Nothing here is a pattern. Everything not
+# listed is read-only: ~/.config, ~/.ssh, dotfiles in the home folder,
+# ~/Library/CloudStorage, the rest of the home folder, /Applications.
+#
+# No sandboxed command can write this file: it must lie outside every
+# folder it lists, and safesh refuses to run anything if it does not.
+version: 1
+
+# Write, remove and rename freely.
+temp:
+  - /tmp
+  - /var/tmp
+  - /var/folders
+
+# Tool state and caches: write, remove and rename freely.
+state:
+  - ~/.t3
+  - ~/.claude
+  - ~/.claude_canticode
+  - ~/.codex
+  - ~/.local
+  - ~/.cache
+  - ~/go
+  - ~/.npm
+  - ~/.cargo
+  - ~/.swiftpm
+  - ~/.gradle
+  - ~/.android
+  - ~/Library/Caches
+  - ~/Library/Developer
+  - /opt/homebrew
+
+# Folders of projects (repositories and worktrees). Write anywhere
+# inside; remove and rename only inside the project the command runs in
+# or names. A projects folder inside a state folder takes this rule.
+projects:
+  - ~/work
+  - ~/worktrees
+  - ~/think
+  - /Volumes/Storage/worktrees
+  - ~/.t3/worktrees
+  - ~/.codex/worktrees
+
+# Write, but never remove or rename anything inside.
+write_no_remove:
+  - ~/.t3-rescue
+  - ~/Library/LaunchAgents
+
+# Never removed or renamed, with everything inside and every folder
+# above, whatever the lists above say. Grants no write. The disk root,
+# the home folder and the folders above it, each folder listed above, a
+# folder holding several repositories and a repository's main checkout
+# are never removable without being listed.
+never_remove: []

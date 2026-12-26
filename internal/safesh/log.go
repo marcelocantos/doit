@@ -17,8 +17,9 @@ type Event struct {
 	PID  int    `json:"pid"`
 	// Kind is "run" (one per invocation), "refused" (a policy refusal),
 	// "unguarded" (a self-sandboxing program started outside the kernel
-	// guard) or "passthrough" (a harness command the owner listed, run
-	// by the system shell as it is).
+	// guard), "passthrough" (a harness command the owner listed, run by
+	// the system shell as it is) or "grant" (an opening given or taken
+	// back).
 	Kind    string   `json:"event"`
 	Dir     string   `json:"cwd,omitempty"`
 	Command string   `json:"command,omitempty"`
@@ -30,6 +31,8 @@ type Event struct {
 	Exit    *int     `json:"exit,omitempty"`
 	Millis  *int64   `json:"ms,omitempty"`
 	Started int      `json:"programs,omitempty"`
+	// Grants are the granted paths in force when the command ran.
+	Grants []string `json:"grants,omitempty"`
 }
 
 // Log appends events to a file as JSON lines. The file belongs outside

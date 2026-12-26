@@ -96,8 +96,12 @@ func Run(ctx context.Context, src string, o Options) int {
 	s := &shell{o: o, command: src}
 	status := s.run(ctx, src)
 	ms := time.Since(start).Milliseconds()
+	var grants []string
+	for _, g := range o.Policy.Grants {
+		grants = append(grants, g.Path)
+	}
 	o.Log.Append(Event{Kind: "run", Dir: o.Dir, Command: src, Exit: &status, Millis: &ms,
-		Started: int(s.started.Load()), Harness: harness(o.Env)})
+		Started: int(s.started.Load()), Harness: harness(o.Env), Grants: grants})
 	if status != 0 && s.failed.Load() && s.refusals.Load() == 0 && !o.Quiet && !o.Inherited {
 		fmt.Fprint(o.Stderr, s.failureNote())
 	}
@@ -141,6 +145,9 @@ func (s *shell) hint(dir string, args, scope []string) {
 			continue
 		}
 		path := absPath(dir, a)
+		if !present(filepath.Dir(path)) {
+			continue // a word with a slash in it, not a path
+		}
 		var h string
 		_, kept := anyWithin(pol.kept(), path)
 		_, project := anyWithin(pol.Projects, path)
@@ -416,7 +423,15 @@ func (p *Policy) Explain(dir string) string {
 		}
 		fmt.Fprintf(&b, "  in %s and its worktrees: %s%s (%s)\n", c.Project, strings.Join(c.Argv, " "), more, c.Reason)
 	}
-	fmt.Fprintf(&b, "\nPolicy: %s. Only the owner changes it.\n", p.Source)
+	for _, g := range p.Grants {
+		what := "write"
+		if g.Remove {
+			what = "write and remove"
+		}
+		fmt.Fprintf(&b, "\nGranted until %s by %s: %s in %s (%s)\n", g.Until.Local().Format("15:04 on 2 Jan"), g.GrantedBy, what, g.Path, g.Reason)
+	}
+	b.WriteString("\nA path outside these needs a grant from the owner or the Overseer. No command can give itself one:\nsay which path, for how long and why.\n")
+	fmt.Fprintf(&b, "\nIn force: %s. Only the owner changes them.\n", p.Source)
 	b.WriteString("\nA refusal is a fixed rule. Do not retry, respell or reach for sudo: tell the owner what you need.\n")
 	return b.String()
 }
