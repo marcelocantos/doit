@@ -1,0 +1,194 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package safesh
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// world is a stand-in machine under the test's temporary folder: a home
+// with private files, a projects folder with two repositories and a
+// worktree, a cache and a temporary folder. No test names the real home.
+type world struct {
+	root, home, work, projA, projB, tree, cache, tmp string
+	policy                                           *Policy
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	root := realPath(t.TempDir())
+	w := &world{root: root,
+		home: filepath.Join(root, "safesh-canary-home"),
+	}
+	w.work = filepath.Join(w.home, "work")
+	w.projA = filepath.Join(w.work, "org", "projA")
+	w.projB = filepath.Join(w.work, "org", "projB")
+	w.tree = filepath.Join(w.home, "trees", "projA-fix")
+	w.cache = filepath.Join(w.home, "cache")
+	w.tmp = filepath.Join(root, "tmp")
+	for _, dir := range []string{
+		filepath.Join(w.home, "Documents"), filepath.Join(w.home, "keys"),
+		filepath.Join(w.projA, ".git", "worktrees", "projA-fix"), filepath.Join(w.projA, "build"), filepath.Join(w.projA, "src"),
+		filepath.Join(w.projB, ".git"), w.tree, w.cache, w.tmp,
+		filepath.Join(w.work, "notes"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, data := range map[string]string{
+		filepath.Join(w.home, "Documents", "thesis.txt"):                      "years of work",
+		filepath.Join(w.home, "keys", "id"):                                   "private key",
+		filepath.Join(w.home, "dotfile"):                                      "settings",
+		filepath.Join(w.projA, "src", "main.go"):                              "package main",
+		filepath.Join(w.projA, "build", "out.o"):                              "object",
+		filepath.Join(w.projB, "unpushed.txt"):                                "unpushed work",
+		filepath.Join(w.work, "notes", "todo.txt"):                            "loose notes",
+		filepath.Join(w.tree, ".git"):                                         "gitdir: " + filepath.Join(w.projA, ".git", "worktrees", "projA-fix") + "\n",
+		filepath.Join(w.projA, ".git", "worktrees", "projA-fix", "commondir"): "../..\n",
+		filepath.Join(w.cache, "blob"):                                        "cached",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.policy = &Policy{
+		Home:     w.home,
+		Projects: []string{w.work, filepath.Join(w.home, "trees")},
+		State:    []string{w.cache},
+		Temp:     []string{w.tmp},
+		Unguarded: []Unguarded{
+			{Program: "swift", Args: []string{"build"}, Reason: "SwiftPM starts its own sandbox"},
+		},
+	}
+	return w
+}
+
+func TestCheckRemove(t *testing.T) {
+	w := newWorld(t)
+	cases := []struct {
+		path    string
+		refused string // a fragment of the reason; "" means allowed
+	}{
+		{"/", "root of the disk"},
+		{w.home, "home folder"},
+		{filepath.Dir(w.home), "home folder"},
+		{w.work, "holds many projects"},
+		{w.cache, "holds many projects or all of a tool's state"},
+		{w.tmp, "holds many projects"},
+		{filepath.Join(w.work, "org"), "holds several repositories"},
+		{w.projA, "main checkout"},
+		{filepath.Join(w.home, "Documents"), "outside the folders"},
+		{filepath.Join(w.home, "dotfile"), "outside the folders"},
+		{"/etc/hosts", "outside the folders"},
+		{filepath.Join(w.projA, "build"), ""},
+		{filepath.Join(w.projA, "src", "main.go"), ""},
+		{w.tree, ""}, // a worktree: its commits live in the main repository
+		{filepath.Join(w.work, "notes"), ""},
+		{filepath.Join(w.cache, "blob"), ""},
+		{filepath.Join(w.tmp, "anything"), ""},
+	}
+	for _, c := range cases {
+		r := w.policy.CheckRemove(c.path)
+		switch {
+		case c.refused == "" && r != nil:
+			t.Errorf("remove %s: refused (%s), want allowed", c.path, r.Why)
+		case c.refused != "" && r == nil:
+			t.Errorf("remove %s: allowed, want a refusal mentioning %q", c.path, c.refused)
+		case c.refused != "" && !strings.Contains(r.Why, c.refused):
+			t.Errorf("remove %s: refused with %q, want it to mention %q", c.path, r.Why, c.refused)
+		}
+	}
+}
+
+func TestCheckArgv(t *testing.T) {
+	w := newWorld(t)
+	cases := []struct {
+		dir     string
+		argv    []string
+		refused bool
+	}{
+		{w.projA, []string{"rm", "-rf", "/"}, true},
+		{w.projA, []string{"rm", "-rf", w.home + "/"}, true},
+		{w.projA, []string{"/bin/rm", "-rf", "--", w.home}, true},
+		{w.projA, []string{"sudo", "rm", "-rf", w.home}, true},
+		{w.projA, []string{"env", "A=1", "nice", "-n", "5", "rm", "-rf", w.work}, true},
+		{w.projA, []string{"timeout", "5", "rm", "-rf", w.home}, true},
+		{w.projA, []string{"rm", "-rf", "../.."}, true}, // the projects folder
+		{w.projA, []string{"rm", "-rf", "."}, true},     // the main checkout itself
+		{w.home, []string{"rm", "-rf", "."}, true},      // home, by its relative name
+		{w.projA, []string{"rmdir", w.home}, true},
+		{w.projA, []string{"mv", w.home, w.tmp}, true},
+		{w.projA, []string{"mv", "build", filepath.Join(w.home, "Documents")}, true},
+		{w.projA, []string{"find", w.home, "-name", "*.o", "-delete"}, true},
+		{w.home, []string{"find", "-name", "*.o", "-delete"}, true},
+		{w.projA, []string{"find", w.work, "-type", "f", "-exec", "rm", "{}", ";"}, true},
+		{w.projA, []string{"rm", "-rf", "build"}, false},
+		{w.projA, []string{"rm", "-f", "src/main.go", "build/out.o"}, false},
+		{w.projA, []string{"rm", "-rf", ""}, false},
+		{w.projA, []string{"mv", "build", "out"}, false},
+		{w.projA, []string{"find", ".", "-name", "*.o", "-delete"}, false},
+		{w.projA, []string{"find", w.home, "-name", "*.o"}, false},
+		{w.projA, []string{"go", "test", "./..."}, false},
+	}
+	for _, c := range cases {
+		r := w.policy.CheckArgv(c.dir, c.argv)
+		if (r != nil) != c.refused {
+			t.Errorf("%q in %s: refused=%v, want %v (%+v)", c.argv, c.dir, r != nil, c.refused, r)
+		}
+	}
+}
+
+func TestRemoveScope(t *testing.T) {
+	w := newWorld(t)
+	gitA := filepath.Join(w.projA, ".git")
+	cases := []struct {
+		dir  string
+		argv []string
+		want []string
+	}{
+		{w.projA, []string{"go", "test", "./..."}, []string{w.projA}},
+		{filepath.Join(w.projA, "src"), []string{"make"}, []string{w.projA}},
+		{w.home, []string{"go", "test"}, nil},
+		{w.work, []string{"make"}, nil},
+		{w.projA, []string{"cleaner", w.home, w.work, filepath.Join(w.work, "org")}, []string{w.projA}},
+		{w.projA, []string{"git", "-C", w.projB, "gc"}, []string{w.projA, w.projB}},
+		{w.projA, []string{"tool", "--out=" + filepath.Join(w.projB, "x")}, []string{w.projA, w.projB}},
+		// A worktree's git state lives in the main repository.
+		{w.tree, []string{"git", "commit"}, []string{w.tree, gitA}},
+		{w.home, []string{"rm", filepath.Join(w.work, "notes", "todo.txt")}, []string{filepath.Join(w.work, "notes", "todo.txt")}},
+	}
+	for _, c := range cases {
+		got := w.policy.RemoveScope(c.dir, c.argv)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("scope of %q in %s:\n got %q\nwant %q", c.argv, c.dir, got, c.want)
+		}
+	}
+}
+
+func TestProfileDeniesFirstThenAllows(t *testing.T) {
+	w := newWorld(t)
+	profile := w.policy.Profile([]string{w.projA})
+	order := []string{
+		"(deny file-write*)",
+		"(allow file-write* (subpath \"" + w.work + "\")",
+		"(deny file-write-unlink (subpath \"" + w.work + "\")",
+		"(allow file-write-unlink (subpath \"" + w.projA + "\"))",
+	}
+	at := 0
+	for _, rule := range order {
+		i := strings.Index(profile[at:], rule)
+		if i < 0 {
+			t.Fatalf("profile lacks %s after offset %d:\n%s", rule, at, profile)
+		}
+		at += i
+	}
+	if strings.Contains(profile, w.projB+"\"))") {
+		t.Errorf("profile lets projB be removed from:\n%s", profile)
+	}
+}

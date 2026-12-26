@@ -72,11 +72,23 @@ var realExecution = map[string]string{
 	"internal/script/review_args_test.go:TestReviewShellExpandsUngatedDollar":      "printf of a test variable",
 	"internal/shell/shell_test.go:TestLiteralWordsMatchTheShell":                   "a shell function that prints its arguments",
 	"mcptools/script_swap_test.go:TestScriptApprovalShowsAndRecordsArguments":      "printf of each argument",
+
+	// safesh: every program goes through guardedOnly, which starts only
+	// what the shell put inside the kernel guard, under a policy that
+	// opens only the test's temporary folder.
+	"internal/safesh/guard_test.go:guardedOnly":                           "starts only listed programs, only inside the kernel guard",
+	"internal/safesh/guard_test.go:wipeHelper":                            "re-runs this test binary; removes only a stand-in home in the temporary folder",
+	"internal/safesh/guard_test.go:TestMain":                              "the test binary as its own helper",
+	"internal/safesh/guard_test.go:TestStrayRemovalSeveralProcessesDown":  "this test binary, inside the guard, against a stand-in home",
+	"internal/safesh/guard_test.go:TestStrayRemovalFromOutsideAnyProject": "this test binary, inside the guard, against a stand-in home",
+	"internal/safesh/guard_test.go:TestGuardLimitsOrdinaryPrograms":       "touch, cp, mv and xargs inside the guard, in the temporary folder",
+	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":              "a fixed table of scripts over harmless programs, under bash and inside the guard",
+	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":               "builtins only; guardedOnly with no program allowed",
 }
 
 // execHelpers start whatever their caller passes, so a call to one counts
 // as starting a process.
-var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend"}
+var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper"}
 
 // containedHelpers may be called freely: they cannot reach the machine.
 var containedHelpers = []string{"syntaxOK", "traceErr"}
@@ -86,6 +98,8 @@ var processStarters = map[string][]string{
 	"os/exec": {"Command", "CommandContext", "Cmd"},
 	"os":      {"StartProcess"},
 	"syscall": {"Exec", "ForkExec", "StartProcess"},
+	// The shell interpreter's own way to start a program.
+	"mvdan.cc/sh/v3/interp":                           {"DefaultExecHandler"},
 	"github.com/marcelocantos/doit/internal/testexec": {"Real"},
 }
 
