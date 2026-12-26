@@ -256,3 +256,60 @@ func TestKeptFolderTakesWritesAndRefusesRemovals(t *testing.T) {
 		t.Errorf("the kept file was removed, moved or replaced: %q", data)
 	}
 }
+
+// Finding 7, under the real kernel guard, from a worktree whose scope
+// takes in the main repository's git folder. A program that hides its
+// paths from the command line cannot remove an object or a pack, and
+// cannot rename away a folder that leads to a projects folder; git's own
+// way of adding an object (a temporary name, then the final one) works.
+// Every file is one this test made in its temporary folder.
+func TestKernelKeepsGitObjectsAndTheWayToListedFolders(t *testing.T) {
+	skipIfNested(t)
+	w := newWorld(t)
+	objects := filepath.Join(w.projA, ".git", "objects")
+	const kept, added = "1234567890abcdef1234567890abcdef123456", "abcdef7890abcdef1234567890abcdef123456"
+	inner := filepath.Join(w.cache, "tool", "worktrees")
+	for _, dir := range []string{filepath.Join(objects, "ab"), filepath.Join(objects, "pack"), filepath.Join(w.projA, ".git", "refs", "heads"), inner} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	object, pack := filepath.Join(objects, "ab", kept), filepath.Join(objects, "pack", "pack-1f.pack")
+	lock := filepath.Join(w.projA, ".git", "refs", "heads", "main.lock")
+	for _, f := range []string{object, pack, filepath.Join(objects, "ab", "tmp_obj_x"), lock, filepath.Join(w.projA, ".git", "refs", "heads", "main")} {
+		if err := os.WriteFile(f, []byte("git"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.policy.Projects = append(w.policy.Projects, inner)
+	cases := []struct {
+		src string
+		ok  bool
+	}{
+		{`echo "$OBJ/ab/` + kept + `" | /usr/bin/xargs /bin/rm -f`, false},
+		{`echo "$OBJ/pack/pack-1f.pack" | /usr/bin/xargs /bin/rm -f`, false},
+		{`echo "$OBJ/ab" | /usr/bin/xargs -I{} /bin/mv {}/` + kept + ` "$SCRATCH/stolen"`, false},
+		{`echo "$OBJ/ab" | /usr/bin/xargs -I{} /bin/mv {}/tmp_obj_x {}/` + added, true},
+		// A ref is replaced by renaming its lock over it, as git does.
+		{`echo "$REFS" | /usr/bin/xargs -I{} /bin/mv {}/main.lock {}/main`, true},
+		{`echo "$CACHE/tool" | /usr/bin/xargs -I{} /bin/mv {} "$SCRATCH/gone"`, false},
+		{`echo "$CACHE" | /usr/bin/xargs -I{} /bin/mv {} "$SCRATCH/cache-gone"`, false},
+	}
+	for _, c := range cases {
+		var out bytes.Buffer
+		status := Run(context.Background(), c.src, Options{
+			Policy: w.policy, Dir: w.tree,
+			Env:    []string{"OBJ=" + objects, "REFS=" + filepath.Dir(lock), "CACHE=" + w.cache, "SCRATCH=" + w.tmp, "PATH=/usr/bin:/bin"},
+			Stdout: &out, Stderr: &out, Quiet: true,
+			Exec: guardedOnly(t, "/bin/rm", "/bin/mv", "/usr/bin/xargs"),
+		})
+		if (status == 0) != c.ok {
+			t.Errorf("%s: status %d, want success=%v\n%s", c.src, status, c.ok, out.String())
+		}
+	}
+	for _, f := range []string{object, pack, filepath.Join(objects, "ab", added), inner} {
+		if !exists(f) {
+			t.Errorf("lost %s", strings.TrimPrefix(f, w.home))
+		}
+	}
+}

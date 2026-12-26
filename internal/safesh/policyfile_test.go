@@ -59,8 +59,81 @@ func TestDefaultFilesLoad(t *testing.T) {
 			t.Errorf("unguarded program %q is not a path", u.Program)
 		}
 	}
-	if len(p.PassThrough)+len(p.Commands)+len(p.Grants) != 0 {
-		t.Errorf("the default passes through, unguards or grants: %+v %+v %+v", p.PassThrough, p.Commands, p.Grants)
+	if len(p.PassThrough)+len(p.Commands)+len(p.Grants)+len(p.Unguarded) != 0 {
+		t.Errorf("the default passes through, unguards or grants: %+v %+v %+v %+v", p.PassThrough, p.Commands, p.Grants, p.Unguarded)
+	}
+	// Finding 8: on the defaults the check has nothing to warn about, and
+	// says the defaults are what is in force.
+	report := p.Check("/usr/bin/true", "/usr/bin:/bin")
+	if len(report.Warnings) != 0 {
+		t.Errorf("--check warns on the built-in defaults: %q", report.Warnings)
+	}
+	if len(report.Notes) == 0 || !strings.Contains(report.Notes[0], "built-in default") {
+		t.Errorf("--check does not say the defaults are in force: %q", report.Notes)
+	}
+}
+
+// Finding 8: the check looks at everything that can run outside the
+// guard, project commands and pass-through entries included. Each
+// warning is for a file a guarded command could write.
+func TestCheckCoversProjectCommandsAndPassThrough(t *testing.T) {
+	w := newWorld(t)
+	script := filepath.Join(w.cache, "hooks", "rules.py")
+	fakeMake := filepath.Join(w.tmp, "make")
+	os.MkdirAll(filepath.Dir(script), 0o755)
+	for _, f := range []string{script, fakeMake} {
+		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.policy.Unguarded = nil
+	if got := w.policy.Check("/usr/bin/true", "/usr/bin:/bin"); len(got.Warnings) != 0 {
+		t.Fatalf("a policy with nothing unguarded warns: %q", got.Warnings)
+	}
+	w.policy.Commands = []UnguardedCommand{
+		{Project: w.projA, Argv: []string{"make", "gate"}, Reason: "r"},
+		{Project: w.projA, Argv: []string{"no-such-program-safesh", "x"}, Reason: "r"},
+		{Project: filepath.Join(w.work, "notes"), Argv: []string{"make"}, Reason: "r"},
+	}
+	w.policy.PassThrough = []PassThrough{
+		{Command: "/usr/bin/python3 " + script, Reason: "a hook in the cache"},
+		{Command: "python3-not-in-the-fixed-path x", Reason: "r"},
+		{Command: script + " --flag", Reason: "the script itself, in the cache"},
+		{Command: "/usr/bin/true", Reason: "fine"},
+	}
+	// With the test's temporary folder first on PATH, `make` is a file a
+	// command could have written.
+	report := w.policy.Check("/usr/bin/true", w.tmp+":/usr/bin:/bin")
+	all := strings.Join(report.Warnings, "\n")
+	for _, want := range []string{
+		fakeMake + ", in a folder commands may write",
+		"no-such-program-safesh is not on PATH",
+		"is not a repository inside a projects folder",
+		script + " is in a folder commands may write, so a command could rewrite",
+		"python3-not-in-the-fixed-path is not in " + PassThroughPath,
+		script + " is in a folder commands may write, so a command could replace",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("--check lacks %q:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, `"/usr/bin/true"`) {
+		t.Errorf("--check warns about a pass-through command nothing can rewrite:\n%s", all)
+	}
+	// On the system's own make, the listed command is a note, not a fault.
+	w.policy.Commands, w.policy.PassThrough = w.policy.Commands[:1], nil
+	if report := w.policy.Check("/usr/bin/true", "/usr/bin:/bin"); len(report.Warnings) != 0 || len(report.Notes) == 0 {
+		t.Errorf("a sound project command: warnings %q, notes %q", report.Warnings, report.Notes)
+	}
+}
+
+// Finding 9: a pass-through command gets a fixed PATH and none of the
+// variables that make a shell or an interpreter load code.
+func TestPassThroughEnvironmentIsScrubbed(t *testing.T) {
+	env := PassThroughEnv([]string{"PATH=/tmp/evil:/usr/bin", "BASH_ENV=/tmp/evil.sh", "ENV=/tmp/e", "DYLD_INSERT_LIBRARIES=/tmp/x.dylib",
+		"BASH_FUNC_python3%%=() { evil; }", "PYTHONSTARTUP=/tmp/s.py", "NODE_OPTIONS=--require /tmp/x.js", "HOME=/Users/x", "CLAUDE_PROJECT_DIR=/p", "API_KEY=k"})
+	if !slices.Equal(env, []string{"PATH=" + PassThroughPath, "HOME=/Users/x", "CLAUDE_PROJECT_DIR=/p", "API_KEY=k"}) {
+		t.Errorf("pass-through environment: %q", env)
 	}
 }
 
@@ -250,8 +323,8 @@ func TestGrantsOpenOnePathForAWhile(t *testing.T) {
 	if len(p.GrantFaults) != 3 || p.CheckWrite(zshrc) == nil {
 		t.Errorf("faulty grants: %q; the dotfile writable: %v", p.GrantFaults, p.CheckWrite(zshrc) == nil)
 	}
-	if len(p.Check("/nonexistent/safesh")) < 3 {
-		t.Errorf("--check does not list the ignored grants: %q", p.Check("/nonexistent/safesh"))
+	if got := p.Check("/nonexistent/safesh", "/usr/bin:/bin").Warnings; len(got) < 3 {
+		t.Errorf("--check does not list the ignored grants: %q", got)
 	}
 }
 

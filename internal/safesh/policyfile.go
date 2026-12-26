@@ -250,6 +250,10 @@ func Parse(folders, policy []byte, home string) (*Policy, error) {
 				fault("%s: %q is the home folder or a folder above it", key, raw)
 				continue
 			}
+			if !profileSafe(path) {
+				fault("%s: %q has a control character in it, which a kernel profile cannot spell", key, raw)
+				continue
+			}
 			out = append(out, path)
 		}
 		return out
@@ -267,7 +271,9 @@ func Parse(folders, policy []byte, home string) (*Policy, error) {
 		if u.Reason == "" {
 			fault("%s: needs a reason", key)
 		}
-		if strings.HasPrefix(u.Program, "~/") || filepath.IsAbs(u.Program) {
+		if strings.Contains(u.Program, "=") {
+			fault("%s: program %q has \"=\" in its path, which env would read as an assignment", key, u.Program)
+		} else if strings.HasPrefix(u.Program, "~/") || filepath.IsAbs(u.Program) {
 			p.Unguarded = append(p.Unguarded, Unguarded{Program: expand(key, u.Program), Args: u.Args, Reason: u.Reason})
 		} else {
 			fault("%s: program %q must be the program file's absolute path, not a name", key, u.Program)
@@ -374,6 +380,8 @@ func (p *Policy) readGrant(file, home string, now time.Time, closed []string) (*
 		return nil, fmt.Errorf("path %q is not an absolute path (or one starting with ~/)", f.Path)
 	case within(path, p.Home):
 		return nil, fmt.Errorf("path %q is the home folder or a folder above it", f.Path)
+	case !profileSafe(path):
+		return nil, fmt.Errorf("path %q has a control character in it", f.Path)
 	case f.Reason == "" || f.GrantedBy == "":
 		return nil, errors.New("needs a reason and granted_by")
 	}
@@ -431,29 +439,120 @@ func WriteGrant(files Files, home string, now time.Time, path string, remove boo
 	return nil, fmt.Errorf("the grant would not take effect: %w", err)
 }
 
-// Check lists what an owner should know about the policy in force that
-// the loader does not refuse: files the guard trusts that a guarded
-// command could rewrite, and grants it left out. self is the safesh
-// binary.
-func (p *Policy) Check(self string) []string {
-	var warn []string
+// PassThroughPath is the PATH a pass-through command gets. It is fixed,
+// and holds only folders no guarded program can write, so the words of
+// the owner's command are found where the owner would expect and
+// nowhere a command could have put a stand-in.
+const PassThroughPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+// PassThroughEnv returns env as a pass-through command gets it: with
+// the fixed PATH and without the variables that make a shell or an
+// interpreter load code (see Scrubbed).
+func PassThroughEnv(env []string) []string {
+	out := []string{"PATH=" + PassThroughPath}
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); name != "PATH" && !Scrubbed(name) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// RealPath returns the path the kernel would reach from path.
+func RealPath(path string) string { return realPath(path) }
+
+// lookUp finds the program a command word names, in the folders of
+// pathList, as an absolute path with symbolic links resolved.
+func lookUp(word, dir, pathList string) string {
+	if strings.Contains(word, "/") {
+		return absPath(dir, word)
+	}
+	for _, folder := range filepath.SplitList(pathList) {
+		candidate := filepath.Join(folder, word)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return realPath(candidate)
+		}
+	}
+	return ""
+}
+
+// Report is what `safesh --check` says about a policy that loaded.
+type Report struct {
+	// Warnings are faults the loader does not refuse: a file the guard
+	// trusts that a guarded command could rewrite, a rule that can never
+	// apply, a grant left out.
+	Warnings []string
+	// Notes are facts the owner should have in view, and nothing to fix.
+	Notes []string
+}
+
+// Check examines the policy in force. self is the safesh binary and
+// pathList the PATH commands are found on (the owner's, at the check).
+//
+// The rule behind every warning: what runs outside the guard, and what
+// decides that, must be a file no guarded program can write.
+func (p *Policy) Check(self, pathList string) Report {
+	var r Report
+	warn := func(format string, args ...any) { r.Warnings = append(r.Warnings, fmt.Sprintf(format, args...)) }
+	note := func(format string, args ...any) { r.Notes = append(r.Notes, fmt.Sprintf(format, args...)) }
+	if strings.Contains(p.Source, "the built-in default") {
+		note("%s", p.Source)
+	}
 	if self = realPath(self); p.writable(self) {
-		warn = append(warn, self+": the safesh binary is in a folder commands may write; install it outside them (for example beside the policy file)")
+		warn("%s: the safesh binary is in a folder commands may write; install it outside them (for example beside the policy file)", self)
 	}
 	for _, u := range p.Unguarded {
 		if _, err := os.Stat(u.Program); err != nil {
-			warn = append(warn, u.Program+": unguarded program does not exist, so the rule never applies")
+			warn("%s: unguarded program does not exist, so the rule never applies", u.Program)
 		} else if p.writable(u.Program) {
-			warn = append(warn, u.Program+": unguarded program is in a folder commands may write, so a command could replace it")
+			warn("%s: unguarded program is in a folder commands may write, so a command could replace it; it stays guarded and the rule never applies", u.Program)
+		} else {
+			note("%s %s runs outside the guard with the whole account's write access, and so does all it starts", u.Program, strings.Join(u.Args, " "))
 		}
 	}
 	for _, c := range p.Commands {
+		words := strings.Join(c.Argv, " ")
 		if p.ProjectRoot(c.Project) != c.Project {
-			warn = append(warn, c.Project+": unguarded_commands project is not a repository inside a projects folder, so the rule never applies")
+			warn("%s: unguarded_commands project is not a repository inside a projects folder, so the rule for %q never applies", c.Project, words)
+		}
+		switch program := lookUp(c.Argv[0], c.Project, pathList); {
+		case program == "":
+			warn("%q in %s: %s is not on PATH here, so the rule may never apply", words, c.Project, c.Argv[0])
+		case p.writable(program):
+			warn("%q in %s: %s is %s, in a folder commands may write, so a command could replace it; it stays guarded and the rule never applies", words, c.Project, c.Argv[0], program)
+		default:
+			note("%q in %s runs outside the guard: it trusts that project's own files (its Makefile), every program on PATH and the environment", words, c.Project)
+		}
+		if c.MoreArgs {
+			note("%q in %s takes any further words (more_args), unguarded too", words, c.Project)
+		}
+	}
+	for _, c := range p.PassThrough {
+		words := strings.Fields(c.Command)
+		if program := lookUp(words[0], "/", PassThroughPath); program == "" {
+			warn("pass-through %q: %s is not in %s, the PATH a pass-through command gets; give its absolute path", c.Command, words[0], PassThroughPath)
+		} else if p.writable(program) {
+			warn("pass-through %q: %s is in a folder commands may write, so a command could replace what runs unguarded", c.Command, program)
+		}
+		for _, word := range words[1:] {
+			word = strings.Trim(word, `"'`)
+			path := expandPath(p.Home, word)
+			if path == "" {
+				continue
+			}
+			if _, err := os.Lstat(path); err == nil && p.writable(path) {
+				warn("pass-through %q: %s is in a folder commands may write, so a command could rewrite what runs unguarded", c.Command, path)
+			}
+		}
+		note("pass-through %q runs under /bin/bash outside the guard", c.Command)
+	}
+	for _, folder := range p.Projects {
+		if _, err := os.Lstat(filepath.Join(folder, ".git")); err == nil {
+			note("%s: this projects folder is itself a repository, so a command run anywhere in it (outside a repository of its own) may remove anything in it", folder)
 		}
 	}
 	for _, f := range p.GrantFaults {
-		warn = append(warn, "grant ignored: "+f)
+		warn("grant ignored: %s", f)
 	}
-	return warn
+	return r
 }

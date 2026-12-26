@@ -26,13 +26,20 @@ fail() {
 
 # A policy file safesh refuses would fail every command of the session.
 # Say so once, here, instead. Warnings (status 1) are the owner's to
-# weigh and do not stop the session.
+# weigh: they are printed and do not stop the session.
 status=0
 report=$("$here/safesh" --check 2>&1) || status=$?
-if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+case $status in
+0) ;;
+1)
+	echo "claude-safesh: safesh --check has warnings; the session starts anyway:" >&2
+	echo "$report" >&2
+	;;
+*)
 	echo "$report" >&2
 	fail "safesh --check failed with status $status"
-fi
+	;;
+esac
 
 export CLAUDE_CODE_SHELL_PREFIX="$prefix"
 exec "$claude" "$@"

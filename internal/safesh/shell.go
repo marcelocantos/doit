@@ -16,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"testing"
 	"time"
 
 	"mvdan.cc/sh/v3/expand"
@@ -69,10 +68,22 @@ type shell struct {
 	started  atomic.Int64
 	failed   atomic.Bool // a guarded program exited non-zero
 	refusals atomic.Int64
+	// stop ends the run at the first refusal: nothing more is started
+	// or opened, wherever in the command line the refusal happened.
+	stop      context.CancelFunc
+	inherited sync.Once
 
 	mu    sync.Mutex
 	hints []string // paths a failed program named that its guard denies
 }
+
+// PrefixName is the name safesh takes the form of
+// CLAUDE_CODE_SHELL_PREFIX under: its one argument is the command.
+const PrefixName = "safesh-prefix"
+
+// mustFake is set by this package's tests: Run then insists on a fake
+// program starter. The shipped binary carries no test code.
+var mustFake bool
 
 // NestedFlag is the first argument safesh gives itself when a command
 // starts a shell. A nested safesh never passes a command through: only
@@ -86,7 +97,7 @@ var errRefused = errors.New("refused by safesh")
 
 // Run interprets src and returns its exit status.
 func Run(ctx context.Context, src string, o Options) int {
-	if o.Exec == nil && testing.Testing() {
+	if o.Exec == nil && mustFake {
 		panic("safesh: Run under go test without Options.Exec would start real programs; pass a fake")
 	}
 	if o.Name == "" {
@@ -121,7 +132,7 @@ func (s *shell) failureNote() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.hints) == 0 {
-		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove. (If it is \"sandbox_apply: Operation not permitted\", the program starts a sandbox of its own, which cannot nest: give the owner the exact command and folder to list.)\n"
+		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove. (If it is \"sandbox_apply: Operation not permitted\", the program starts a sandbox of its own, which cannot nest. For swift build, test, run or package add --disable-sandbox: this guard already fences it. For anything else give the owner the exact command and folder.)\n"
 	}
 	var b strings.Builder
 	b.WriteString("safesh: note: if that failure is \"Operation not permitted\", the likely cause is a path this command named:\n")
@@ -215,13 +226,20 @@ func (s *shell) run(ctx context.Context, src string) int {
 		fmt.Fprintf(o.Stderr, "safesh: %v\n", err)
 		return 2
 	}
+	// Cancelled only by a refusal. A background job that is still
+	// running when the command line ends is left running, as bash
+	// leaves it; cancelling here would kill it.
+	ctx, s.stop = context.WithCancel(ctx)
 	err = r.Run(ctx, file)
 	var exit interp.ExitStatus
 	switch {
+	// A refusal anywhere is the status of the whole command line: in a
+	// subshell, a substitution or a background job the interpreter would
+	// otherwise carry on, or report the status of something else.
+	case s.refusals.Load() > 0 || errors.Is(err, errRefused):
+		return RefusedStatus
 	case err == nil:
 		return 0
-	case errors.Is(err, errRefused) || s.refusals.Load() > 0 && !errors.As(err, &exit):
-		return RefusedStatus
 	case errors.As(err, &exit):
 		return int(exit)
 	default:
@@ -250,35 +268,73 @@ func (s *shell) call(_ context.Context, args []string) ([]string, error) {
 	return args, nil
 }
 
-// refuse reports a refusal to the agent and the log. The run ends: a
-// command after a refused one was written expecting it to have happened.
-func (s *shell) refuse(hc interp.HandlerContext, r *Refusal, what string, argv []string) {
+// refuse reports a refusal to the agent and the log, and ends the run:
+// a command after a refused one was written expecting it to have
+// happened. The message goes to safesh's own standard error, not the
+// command's, which the command line may have sent to /dev/null.
+func (s *shell) refuse(dir string, r *Refusal, what string, argv []string) {
 	s.refusals.Add(1)
-	fmt.Fprint(hc.Stderr, r.Message(what))
-	fmt.Fprint(hc.Stderr, "  The rest of this command line did not run.\n")
-	s.o.Log.Append(Event{Kind: "refused", Dir: hc.Dir, Command: s.command, Argv: argv,
+	s.mu.Lock()
+	fmt.Fprint(s.o.Stderr, r.Message(what)+"  safesh stopped this command line here: the rest of it did not run.\n")
+	s.mu.Unlock()
+	s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Argv: argv,
 		Op: r.Op, Path: r.Path, Why: r.Why, Harness: harness(s.o.Env)})
+	if s.stop != nil {
+		s.stop()
+	}
 }
 
 const writeFlags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREATE | os.O_TRUNC
 
 // open is the redirection handler: every file the interpreter itself
 // opens comes through here with its expanded path.
+//
+// A write is judged twice, and neither time on the text. First the path
+// the kernel would reach (realPath) is judged. Then that path, not the
+// one typed, is opened so that no symbolic link is followed and nothing
+// is truncated, the kernel is asked what file the descriptor holds, and
+// that is judged again before a byte changes. A path swapped between
+// the two moments fails to open; it is never followed.
 func (s *shell) open(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
 	hc := interp.HandlerCtx(ctx)
-	if path != "" && !filepath.IsAbs(path) {
-		path = filepath.Join(hc.Dir, path)
+	if s.refusals.Load() > 0 {
+		return nil, errRefused
 	}
-	if flag&writeFlags != 0 {
-		if r := s.o.Policy.CheckWrite(absPath(hc.Dir, path)); r != nil {
-			s.refuse(hc, r, "> "+path, nil)
-			return nil, errRefused
+	if flag&writeFlags == 0 {
+		if path != "" && !filepath.IsAbs(path) {
+			path = hc.Dir + "/" + path
 		}
-		if s.o.DryRun {
-			return discard{}, nil
+		return os.OpenFile(path, flag, perm)
+	}
+	real := absPath(hc.Dir, path)
+	if r := s.o.Policy.CheckWrite(real); r != nil {
+		s.refuse(hc.Dir, r, "> "+path, nil)
+		return nil, errRefused
+	}
+	if s.o.DryRun {
+		return discard{}, nil
+	}
+	f, err := openJudged(real, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if got, ok := openedPath(f, real); !ok {
+		f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("safesh cannot tell which file this opened, so it was not written")}
+	} else if r := s.o.Policy.CheckWrite(got); r != nil {
+		f.Close()
+		s.refuse(hc.Dir, r, "> "+path, nil)
+		return nil, errRefused
+	}
+	if flag&os.O_TRUNC != 0 {
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+			if err := f.Truncate(0); err != nil {
+				f.Close()
+				return nil, err
+			}
 		}
 	}
-	return os.OpenFile(path, flag, perm)
+	return f, nil
 }
 
 type discard struct{}
@@ -298,9 +354,12 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	}
 	return func(ctx context.Context, args []string) error {
 		hc := interp.HandlerCtx(ctx)
+		if s.refusals.Load() > 0 {
+			return errRefused
+		}
 		pol := s.o.Policy
 		if r := pol.CheckArgv(hc.Dir, args); r != nil {
-			s.refuse(hc, r, strings.Join(args, " "), args)
+			s.refuse(hc.Dir, r, strings.Join(args, " "), args)
 			return errRefused
 		}
 		path, err := interp.LookPathDir(hc.Dir, hc.Env, args[0])
@@ -312,38 +371,32 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 			path = args[0]
 		}
 		s.started.Add(1)
+		// The file that will run, whatever name led to it.
+		program := absPath(hc.Dir, path)
 		switch {
-		case s.o.Self != "" && (shells[filepath.Base(path)] || realPath(path) == realPath(s.o.Self)):
+		case s.o.Self != "" && (shells[filepath.Base(path)] || program == realPath(s.o.Self)):
 			// The nested shell is this interpreter again. It is not put
 			// in the guard itself; it guards what it starts. That holds
-			// for safesh called by its own name too.
-			return next(ctx, append([]string{s.o.Self, NestedFlag}, args[1:]...))
+			// for safesh called by its own name too, and by the name it
+			// takes a prefix command under.
+			nested := []string{s.o.Self, NestedFlag}
+			if !shells[filepath.Base(path)] && filepath.Base(path) == PrefixName {
+				nested = append(nested, "--prefix")
+			}
+			return next(ctx, append(nested, args[1:]...))
 		case s.o.Inherited:
+			// No guard of safesh's own can be applied inside another
+			// sandbox. Say so in the log, once a run.
+			s.inherited.Do(func() {
+				s.o.Log.Append(Event{Kind: "inherited", Dir: hc.Dir, Command: s.command, Harness: harness(s.o.Env),
+					Why: "safesh is itself inside a sandbox, so programs start with that one and no guard of safesh's own"})
+			})
 			return next(ctx, append([]string{path}, args[1:]...))
 		}
-		unguarded := func(why string) error {
+		if why := pol.exempt(hc.Dir, program, args); why != "" {
 			s.o.Log.Append(Event{Kind: "unguarded", Dir: hc.Dir, Command: s.command, Argv: args,
-				Why: why, Harness: harness(s.o.Env)})
-			return next(ctx, append([]string{path}, args[1:]...))
-		}
-		// A self-sandboxing program is known by its file. Behind a
-		// wrapper (env, nice) the program is looked up the way the
-		// wrapper will, and started by the path that was judged.
-		if real := unwrap(args); len(real) > 0 {
-			program := path
-			if at := len(args) - len(real); at > 0 {
-				if program, err = interp.LookPathDir(hc.Dir, hc.Env, real[0]); err == nil {
-					args = slices.Concat(args[:at], []string{program}, real[1:])
-				}
-			}
-			if err == nil {
-				if u := pol.unguarded(realPath(program), real[1:]); u != nil {
-					return unguarded(u.Reason)
-				}
-			}
-		}
-		if c := pol.unguardedCommand(hc.Dir, args); c != nil {
-			return unguarded(c.Reason)
+				Path: program, Why: why, Harness: harness(s.o.Env)})
+			return next(ctx, unguardedStart(hc.Env, program, args[1:]))
 		}
 		scope := pol.RemoveScope(hc.Dir, args)
 		guarded := append([]string{SandboxExec, "-p", pol.Profile(scope), path}, args[1:]...)
@@ -354,6 +407,28 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		}
 		return err
 	}
+}
+
+// unguardedStart is the argument vector that starts program outside the
+// guard: by the path that was judged, and without the variables in env
+// that would make it load code or pick a toolchain of the command
+// line's choosing (see Scrubbed).
+func unguardedStart(env expand.Environ, program string, args []string) []string {
+	var names, drop []string
+	env.Each(func(name string, vr expand.Variable) bool {
+		if vr.Exported && Scrubbed(name) {
+			names = append(names, name)
+		}
+		return true
+	})
+	slices.Sort(names)
+	for _, name := range names {
+		drop = append(drop, "-u", name)
+	}
+	if len(drop) == 0 {
+		return append([]string{program}, args...)
+	}
+	return slices.Concat([]string{"/usr/bin/env"}, drop, []string{program}, args)
 }
 
 // InsideGuard reports whether this process is already inside a sandbox

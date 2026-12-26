@@ -17,6 +17,7 @@ import (
 type fixture struct {
 	dir                 string
 	passed, interpreted []string
+	passedEnv           []string
 }
 
 func setup(t *testing.T, policy string) *fixture {
@@ -34,7 +35,10 @@ func setup(t *testing.T, policy string) *fixture {
 	f := &fixture{dir: dir}
 	oldFile, oldPass, oldRun := filesRoot, passThrough, runShell
 	filesRoot = dir
-	passThrough = func(command string) error { f.passed = append(f.passed, command); return nil }
+	passThrough = func(command string, env []string) error {
+		f.passed, f.passedEnv = append(f.passed, command), env
+		return nil
+	}
 	runShell = func(_ context.Context, src string, o safesh.Options) int {
 		f.interpreted = append(f.interpreted, src)
 		return 0
@@ -66,7 +70,7 @@ func TestOnlyTheHarnessStartPassesThrough(t *testing.T) {
 		{[]string{"safesh", "--prefix", hook}, true},
 		{[]string{"/opt/x/safesh-prefix", hook}, true},
 		{[]string{"safesh", safesh.NestedFlag, "--prefix", hook}, false},
-		{[]string{"/opt/x/safesh-prefix", safesh.NestedFlag, hook}, false},
+		{[]string{"/opt/x/safesh-prefix", safesh.NestedFlag, "--prefix", hook}, false},
 		{[]string{"safesh", "--prefix", wrapped}, false},
 		{[]string{"safesh", "--prefix", hook + " "}, false},
 		{[]string{"safesh", "-c", hook}, false},
@@ -84,6 +88,49 @@ func TestOnlyTheHarnessStartPassesThrough(t *testing.T) {
 		if c.pass && (f.passed[0] != hook || len(f.interpreted) != 0) {
 			t.Errorf("%q: passed %q, interpreted %q", c.argv, f.passed, f.interpreted)
 		}
+	}
+}
+
+// Finding 4: under the launcher safesh is started by the name
+// safesh-prefix, which takes the command as its one word. A shell that
+// command starts is safesh again with bash's own arguments, and they
+// must be read as bash's, whatever name the binary was reached by.
+func TestNestedShellsUnderTheLauncherName(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "build.sh")
+	os.WriteFile(script, []byte("echo from-script\n"), 0o644)
+	cases := []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"/opt/x/safesh-prefix", safesh.NestedFlag, "-c", "echo hi"}, "echo hi"},
+		{[]string{"/opt/x/safesh-prefix", safesh.NestedFlag, "-lc", "echo hi", "name", "arg"}, "echo hi"},
+		{[]string{"/opt/x/safesh-prefix", safesh.NestedFlag, script}, "echo from-script\n"},
+		{[]string{"/opt/x/safesh-prefix", "echo hi"}, "echo hi"},
+	}
+	for _, c := range cases {
+		f := setup(t, policy)
+		if status := run(c.argv); status != 0 || len(f.interpreted) != 1 || f.interpreted[0] != c.want {
+			t.Errorf("%q: status %d, interpreted %q, want %q", c.argv, status, f.interpreted, c.want)
+		}
+	}
+}
+
+// Finding 9: what passes through gets the scrubbed environment.
+func TestPassThroughGetsTheFixedPath(t *testing.T) {
+	f := setup(t, policy)
+	t.Setenv("BASH_ENV", "/tmp/evil.sh")
+	t.Setenv("PATH", "/tmp/evil:/usr/bin")
+	run([]string{"safesh", "--prefix", hook})
+	if len(f.passed) != 1 {
+		t.Fatalf("passed %q", f.passed)
+	}
+	for _, kv := range f.passedEnv {
+		if kv == "BASH_ENV=/tmp/evil.sh" || kv == "PATH=/tmp/evil:/usr/bin" {
+			t.Errorf("a pass-through command inherited %s", kv)
+		}
+	}
+	if f.passedEnv[0] != "PATH="+safesh.PassThroughPath {
+		t.Errorf("pass-through PATH: %q", f.passedEnv[0])
 	}
 }
 

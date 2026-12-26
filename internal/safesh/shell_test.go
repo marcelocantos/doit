@@ -116,6 +116,7 @@ func TestDestructiveCommandsAreRefusedBeforeAnythingStarts(t *testing.T) {
 				}
 			}
 			for _, want := range []string{"REFUSED, nothing was changed", c.path, "Do not retry", "did not run"} {
+				// safesh's own standard error, here and always
 				if !strings.Contains(res.stderr, want) {
 					t.Errorf("message lacks %q:\n%s", want, res.stderr)
 				}
@@ -179,7 +180,7 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(w.projA, "selfbox"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	res := interpret(t, w, w.projA, `selfbox build -c release; selfbox format .; ./selfbox build; env A=1 nice selfbox build`, false, onPath)
+	res := interpret(t, w, w.projA, `selfbox build -c release; selfbox format .; ./selfbox build; DEVELOPER_DIR=/x MAKEFLAGS=-e DYLD_INSERT_LIBRARIES=/y KEEP=1 selfbox build`, false, onPath)
 	if len(res.calls) != 4 {
 		t.Fatalf("calls %q", res.calls)
 	}
@@ -192,9 +193,10 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	if res.calls[2][0] != SandboxExec {
 		t.Errorf("another file named selfbox must be guarded: the rule is for a file, not a name: %q", res.calls[2])
 	}
-	// Behind wrappers, the program started is the file that was judged.
-	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "A=1", "nice", w.selfbox, "build"}) {
-		t.Errorf("wrapped selfbox build: %q", c)
+	// Outside the guard a program gets no variable that would choose
+	// its toolchain or make it load code (finding 3).
+	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "-u", "DEVELOPER_DIR", "-u", "DYLD_INSERT_LIBRARIES", "-u", "MAKEFLAGS", w.selfbox, "build"}) {
+		t.Errorf("selfbox build with loader variables set: %q", c)
 	}
 	unguarded := 0
 	for _, e := range res.events {

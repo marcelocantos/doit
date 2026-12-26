@@ -45,8 +45,12 @@ var filesRoot string
 
 // passThrough replaces this process with the system shell running a
 // harness command. A test replaces it.
-var passThrough = func(command string) error {
-	return syscall.Exec("/bin/bash", []string{"bash", "-c", command}, os.Environ())
+//
+// The command is the owner's text and so must everything else be that
+// decides what it does: no startup file, a fixed PATH, and none of the
+// variables that make a shell or an interpreter load code.
+var passThrough = func(command string, env []string) error {
+	return syscall.Exec("/bin/bash", []string{"bash", "--noprofile", "--norc", "-c", command}, env)
 }
 
 // runShell interprets a command. A test replaces it.
@@ -91,7 +95,11 @@ func run(argv []string) int {
 		fmt.Fprintln(os.Stderr, "safesh:", err)
 		return 2
 	}
+	// The binary itself, not the name it was started by: a nested shell
+	// is started by this path, and under the launcher the name is the
+	// link safesh-prefix, which takes one word and no options.
 	self, _ := os.Executable()
+	self = safesh.RealPath(self)
 	o := safesh.Options{
 		Policy: policy,
 		Dir:    dir, Env: os.Environ(),
@@ -103,7 +111,7 @@ func run(argv []string) int {
 
 	var src string
 	haveSrc := false
-	if filepath.Base(argv[0]) == "safesh-prefix" {
+	if !nested && filepath.Base(argv[0]) == safesh.PrefixName {
 		args = append([]string{"--prefix"}, args...)
 	}
 	for len(args) > 0 && !haveSrc {
@@ -119,7 +127,7 @@ func run(argv []string) int {
 			fmt.Print(o.Policy.Explain(dir))
 			return 0
 		case a == "--check":
-			return check(policy, self, o.Inherited)
+			return check(policy, self, o.Inherited, o.Log)
 		case a == "--grants":
 			return listGrants(policy)
 		case a == "--grant" || a == "--revoke":
@@ -145,7 +153,7 @@ func run(argv []string) int {
 			// shell a command started: see safesh.NestedFlag.
 			if rule := policy.PassThroughFor(src); rule != nil && !nested {
 				o.Log.Append(safesh.Event{Kind: "passthrough", Dir: dir, Command: src, Why: rule.Reason})
-				if err := passThrough(src); err != nil {
+				if err := passThrough(src, safesh.PassThroughEnv(os.Environ())); err != nil {
 					fmt.Fprintln(os.Stderr, "safesh: could not start /bin/bash for a pass-through command:", err)
 					return 127
 				}
@@ -212,23 +220,32 @@ script:
 
 // check reports the policy in force and what is doubtful about it. The
 // policy has loaded, so the faults that stop safesh are already ruled
-// out; what is left is for the owner to weigh.
-func check(policy *safesh.Policy, self string, inherited bool) int {
+// out; what is left is for the owner to weigh. The result goes to the
+// log too, so a session's log says what it started with.
+func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) int {
 	fmt.Printf("policy:       %s\nlog:          %s\nsafesh:       %s\n", policy.Source, policy.LogPath, self)
 	fmt.Printf("pass-through: %d command(s)\nunguarded:    %d program rule(s), %d project command(s)\n",
 		len(policy.PassThrough), len(policy.Unguarded), len(policy.Commands))
 	if inherited {
 		fmt.Println("note: this check ran inside a sandbox; programs would inherit that one and get no guard of safesh's own")
 	}
-	warnings := policy.Check(self)
-	for _, w := range warnings {
+	report := policy.Check(self, os.Getenv("PATH"))
+	for _, n := range report.Notes {
+		fmt.Println("note:", n)
+	}
+	for _, w := range report.Warnings {
 		fmt.Println("warning:", w)
 	}
-	if len(warnings) > 0 {
-		return 1
+	status, verdict := 0, "ok"
+	if len(report.Warnings) > 0 {
+		status, verdict = 1, fmt.Sprintf("%d warning(s)", len(report.Warnings))
 	}
-	fmt.Println("ok")
-	return 0
+	log.Append(safesh.Event{Kind: "check", Path: self, Exit: &status,
+		Why: policy.Source + "; " + verdict + ": " + strings.Join(append(report.Warnings, report.Notes...), " | ")})
+	if status == 0 {
+		fmt.Println("ok")
+	}
+	return status
 }
 
 func listGrants(policy *safesh.Policy) int {

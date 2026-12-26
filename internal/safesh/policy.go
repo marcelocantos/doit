@@ -120,43 +120,96 @@ func (p *Policy) Resolve() {
 	}
 }
 
-// realPath cleans path and resolves the symbolic links in the part of
-// it that exists.
+// maxLinks is how many symbolic links one path may pass through, as the
+// kernel limits it.
+const maxLinks = 40
+
+// unresolvable is where a path that leads nowhere (a loop of symbolic
+// links) is judged. No policy opens it, so the operation is refused.
+const unresolvable = "/.safesh-unresolvable"
+
+// realPath returns the path the kernel would reach from path: each
+// element is taken in turn, a symbolic link is followed where it
+// stands (a dangling one too, to the name it would create), and ".."
+// goes up from the folder actually reached, not from the text before
+// it. The part that does not exist is kept as written.
+//
+// This is the only way a path is read here. A judgement on any other
+// spelling (the cleaned text, or the links that happen to exist) is a
+// judgement on some other file.
 func realPath(path string) string {
-	path = filepath.Clean(path)
-	rest := ""
-	for cur := path; ; {
-		if real, err := filepath.EvalSymlinks(cur); err == nil {
-			return filepath.Join(real, rest)
+	if !filepath.IsAbs(path) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return unresolvable
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return path
-		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		path = abs
 	}
+	pending := strings.Split(path, "/")
+	out, links, missing := "/", 0, false
+	for len(pending) > 0 {
+		el := pending[0]
+		pending = pending[1:]
+		switch el {
+		case "", ".":
+			continue
+		case "..":
+			out, missing = filepath.Dir(out), false
+			continue
+		}
+		next := filepath.Join(out, el)
+		if missing {
+			out = next
+			continue
+		}
+		info, err := os.Lstat(next)
+		if err != nil {
+			out, missing = next, true
+			continue
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			out = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if links++; err != nil || links > maxLinks {
+			return filepath.Join(unresolvable, path)
+		}
+		if filepath.IsAbs(target) {
+			out = "/"
+		}
+		pending = append(strings.Split(target, "/"), pending...)
+	}
+	return out
 }
 
-// absPath resolves path as a command running in dir would.
+// absPath resolves path as a command running in dir would. The two are
+// put together as text and resolved as one, so a ".." after a link in
+// dir goes where the kernel takes it.
 func absPath(dir, path string) string {
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+		path = dir + "/" + path
 	}
 	return realPath(path)
 }
 
 // removalPath is absPath for a removal: the last element is the entry
-// being removed, so a symbolic link there is not followed.
+// being removed, so a symbolic link there is not followed. A trailing
+// slash, "." or ".." names the folder the path leads to, and then the
+// link is followed, as rm and mv follow it.
 func removalPath(dir, path string) string {
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+		path = dir + "/" + path
 	}
-	path = filepath.Clean(path)
-	if path == "/" {
-		return path
+	entry := strings.TrimRight(path, "/")
+	if entry == "" {
+		return "/"
 	}
-	return filepath.Join(realPath(filepath.Dir(path)), filepath.Base(path))
+	at := strings.LastIndex(entry, "/")
+	if base := entry[at+1:]; entry != path || base == "." || base == ".." {
+		return realPath(path)
+	}
+	return filepath.Join(realPath(entry[:at+1]), entry[at+1:])
 }
 
 // within reports whether path is root or inside it.
@@ -199,15 +252,19 @@ func (p *Policy) writable(path string) bool {
 
 // ProjectRoot returns the project that holds path: the nearest folder,
 // at or above path and inside a projects folder, that has a .git entry.
-// It returns "" when there is none.
+// A projects folder that is itself a repository (a notes folder, say) is
+// a project. It returns "" when there is none.
 func (p *Policy) ProjectRoot(path string) string {
 	root, ok := anyWithin(p.Projects, path)
 	if !ok {
 		return ""
 	}
-	for cur := path; cur != root && within(root, cur); cur = filepath.Dir(cur) {
+	for cur := path; within(root, cur); cur = filepath.Dir(cur) {
 		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
 			return cur
+		}
+		if cur == root {
+			break
 		}
 	}
 	return ""
@@ -303,6 +360,10 @@ func (p *Policy) CheckRemoveUnder(path string) *Refusal {
 	if _, ok := anyWithin(p.Projects, path); !ok {
 		return nil
 	}
+	if gitHistory(path) {
+		return ref("It is a repository's history: its commits, branches, reflog or stash. Removing it by hand cannot be undone.",
+			"Use git for this (git branch -D, git stash drop, git worktree remove). A stale lock is removed by its own name (index.lock).")
+	}
 	if info, err := os.Lstat(path); err != nil || !info.IsDir() {
 		return nil
 	}
@@ -310,6 +371,35 @@ func (p *Policy) CheckRemoveUnder(path string) *Refusal {
 		return ref("It is not one project: it holds several repositories.", name)
 	}
 	return nil
+}
+
+// gitHistory reports whether path is a repository's git folder, or the
+// part of one that holds what cannot be made again: objects, refs, the
+// reflog (which holds the stash), packed-refs, HEAD and config. Lock
+// files are not history. Git itself, a program under the kernel guard,
+// is not judged here.
+func gitHistory(path string) bool {
+	if strings.HasSuffix(path, ".lock") {
+		return false
+	}
+	for cur := path; cur != "/" && cur != "."; cur = filepath.Dir(cur) {
+		if filepath.Base(cur) != ".git" {
+			continue
+		}
+		if info, err := os.Lstat(cur); err != nil || !info.IsDir() {
+			continue
+		}
+		if cur == path {
+			return true
+		}
+		rel := strings.Split(path[len(cur)+1:], "/")
+		switch rel[len(rel)-1] {
+		case "packed-refs", "HEAD", "config":
+			return true
+		}
+		return slices.Contains(rel, "objects") || slices.Contains(rel, "refs") || slices.Contains(rel, "logs")
+	}
+	return false
 }
 
 // CheckWrite judges opening path, which absPath has resolved, for
@@ -324,37 +414,86 @@ func (p *Policy) CheckWrite(path string) *Refusal {
 	}
 }
 
-// wrappers run the command that follows them. Each lists its options
-// that take a value as a separate word.
-var wrappers = map[string]string{
-	"sudo": "-u -g -h -p -C -D -R -T -U", "env": "-u -C -S -P", "nice": "-n", "nohup": "", "time": "",
-	"command": "", "exec": "-a", "caffeinate": "-t -w", "timeout": "-s -k", "gtimeout": "-s -k",
-	"ionice": "-c -n -p", "stdbuf": "-i -o -e", "xcrun": "--sdk --toolchain",
-	"sandbox-exec": "-f -n -p -D",
+// wrapper is a program that runs the command that follows it.
+type wrapper struct {
+	// valued lists its options that take the next word as their value.
+	valued string
+	// assigns says NAME=value words may come before the command.
+	assigns bool
+	// chdir is its option that sets the command's working folder.
+	chdir string
+	// positional counts the words before the command that are not
+	// options: timeout's duration.
+	positional int
 }
 
-// unwrap drops leading wrappers, their options and assignments, to find
-// the program that will really run.
-func unwrap(args []string) []string {
-	for len(args) > 0 {
-		wrapper := filepath.Base(args[0])
-		valued, ok := wrappers[wrapper]
+// wrappers are the programs the removal check sees through. This is a
+// model of what each does with its arguments, and a model can be wrong,
+// so it is used only where a miss costs a refusal the kernel guard
+// still backs up. Nothing is ever let out of the guard through it: see
+// exempt.
+var wrappers = map[string]wrapper{
+	"sudo": {valued: "-u -g -h -p -C -R -T -U", assigns: true, chdir: "-D"},
+	"env":  {valued: "-u -P", assigns: true, chdir: "-C"},
+	"nice": {valued: "-n"}, "nohup": {}, "time": {}, "command": {}, "exec": {valued: "-a"},
+	"caffeinate": {valued: "-t -w"}, "timeout": {valued: "-s -k", positional: 1}, "gtimeout": {valued: "-s -k", positional: 1},
+	"ionice": {valued: "-c -n -p"}, "stdbuf": {valued: "-i -o -e"}, "xcrun": {valued: "--sdk --toolchain"},
+	"sandbox-exec": {valued: "-f -n -p -D"}, "arch": {valued: "-arch -e -d"},
+}
+
+var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// unwrap drops leading wrappers and their options to find the command
+// that will really run, and the folder it will run in. A word with "="
+// in it is an assignment only where the wrapper takes assignments (env,
+// sudo) and only when it is spelled as one. The string of `env -S` is
+// split into the words env will make of it.
+func unwrap(dir string, args []string) (string, []string) {
+	for depth := 0; len(args) > 0 && depth < 16; depth++ {
+		name := filepath.Base(args[0])
+		w, ok := wrappers[name]
 		if !ok {
 			break
 		}
 		args = args[1:]
-		for len(args) > 0 && (strings.HasPrefix(args[0], "-") || strings.Contains(args[0], "=")) {
-			if strings.Contains(" "+valued+" ", " "+args[0]+" ") && len(args) > 1 {
+	options:
+		for len(args) > 0 {
+			a := args[0]
+			opt, value, joined := strings.Cut(a, "=")
+			switch {
+			case a == "--":
 				args = args[1:]
+				break options
+			case name == "env" && (a == "-S" || a == "--split-string") && len(args) > 1:
+				args = append(strings.Fields(args[1]), args[2:]...)
+			case name == "env" && strings.HasPrefix(a, "-S") && !strings.HasPrefix(a, "--"):
+				args = append(strings.Fields(a[2:]), args[1:]...)
+			case name == "env" && opt == "--split-string" && joined:
+				args = append(strings.Fields(value), args[1:]...)
+			case w.chdir != "" && opt == "--chdir" && joined:
+				dir, args = absPath(dir, value), args[1:]
+			case w.chdir != "" && (a == w.chdir || a == "--chdir") && len(args) > 1:
+				dir, args = absPath(dir, args[1]), args[2:]
+			case strings.HasPrefix(a, "-"):
+				if strings.Contains(" "+w.valued+" ", " "+a+" ") && len(args) > 1 {
+					args = args[1:]
+				}
+				args = args[1:]
+			case w.assigns && assignment.MatchString(a):
+				args = args[1:]
+			default:
+				break options
 			}
+		}
+		for i := 0; i < w.positional && len(args) > 0; i++ {
 			args = args[1:]
 		}
-		if (wrapper == "timeout" || wrapper == "gtimeout") && len(args) > 0 {
-			args = args[1:] // the duration
-		}
 	}
-	return args
+	return dir, args
 }
+
+// removers are the programs whose operands are entries to remove.
+var removers = map[string]bool{"rm": true, "rmdir": true, "unlink": true, "shred": true, "trash": true, "mv": true}
 
 // operands returns args without options. Everything after "--" is an
 // operand.
@@ -375,7 +514,7 @@ func operands(args []string) []string {
 // dir. It knows the programs agents remove things with; everything else
 // is left to the kernel guard.
 func (p *Policy) CheckArgv(dir string, args []string) *Refusal {
-	args = unwrap(args)
+	dir, args = unwrap(dir, args)
 	if len(args) == 0 {
 		return nil
 	}
@@ -393,12 +532,24 @@ func (p *Policy) CheckArgv(dir string, args []string) *Refusal {
 	case "find":
 		deletes := false
 		for i, a := range args {
-			if a == "-delete" || ((a == "-exec" || a == "-execdir" || a == "-ok") && i+1 < len(args) && filepath.Base(args[i+1]) == "rm") {
+			if a == "-delete" || ((a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir") && i+1 < len(args) && removers[filepath.Base(args[i+1])]) {
 				deletes = true
 			}
 		}
 		if deletes {
-			for _, a := range args[1:] {
+			// find [-H|-L|-P] [-EXdsx] [-f path] path ... expression
+			rest := args[1:]
+			for len(rest) > 0 {
+				a := rest[0]
+				if a == "-f" && len(rest) > 1 {
+					under, rest = append(under, rest[1]), rest[2:]
+				} else if len(a) > 1 && a[0] == '-' && strings.Trim(a[1:], "HLPEXdsx") == "" {
+					rest = rest[1:]
+				} else {
+					break
+				}
+			}
+			for _, a := range rest {
 				if strings.HasPrefix(a, "-") || a == "(" || a == "!" {
 					break
 				}
@@ -445,7 +596,8 @@ func (p *Policy) RemoveScope(dir string, args []string) []string {
 			// A .git file is the project's own text, which any command
 			// may write. Whatever it names, the scope stays inside the
 			// projects folders: it never opens the rest of the disk.
-			if _, ok := anyWithin(p.Projects, dir); !ok {
+			// A path the profile cannot spell exactly is left out.
+			if _, ok := anyWithin(p.Projects, dir); !ok || !profileSafe(dir) {
 				continue
 			}
 			if _, ok := anyWithin(scope, dir); !ok {
@@ -502,20 +654,59 @@ func gitDirs(root string) []string {
 	return out
 }
 
-// unguarded returns the rule that lets the program file at path, which
-// is absolute with symbolic links resolved, run outside the kernel
-// guard, or nil. The file is compared, not the name it was called by.
-func (p *Policy) unguarded(path string, args []string) *Unguarded {
+// exempt returns why the command args, started in dir, runs outside the
+// kernel guard, or "". program is the file that will be started, as an
+// absolute path with symbolic links resolved.
+//
+// This is the one place where words let something out, so nothing in
+// it is a model of another program: the listed program must be the
+// command's first word (never behind env, nice or any other wrapper),
+// the file compared is the file started, and a file in a folder guarded
+// programs can write is never exempt, because one of them could have
+// put it there.
+func (p *Policy) exempt(dir, program string, args []string) string {
+	if p.writable(program) || strings.Contains(program, "=") || len(args) == 0 {
+		return ""
+	}
 	for i := range p.Unguarded {
 		u := &p.Unguarded[i]
-		if u.Program != path || len(args) < len(u.Args) {
-			continue
-		}
-		if slices.Equal(args[:len(u.Args)], u.Args) {
-			return u
+		if u.Program == program && len(args)-1 >= len(u.Args) && slices.Equal(args[1:1+len(u.Args)], u.Args) {
+			return u.Reason
 		}
 	}
-	return nil
+	if c := p.unguardedCommand(dir, args); c != nil {
+		return c.Reason
+	}
+	return ""
+}
+
+// scrubbed lists the variables an unguarded start never inherits: each
+// makes the program, or a shell or toolchain under it, load code or
+// choose a tool from a place the command line named. The list is of
+// known ones, not a proof; PATH stays, because the listed command needs
+// its tools (see the limits in docs/safesh.md).
+var scrubbed = []string{
+	"BASH_ENV", "ENV", "CDPATH", "GLOBIGNORE", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "IFS",
+	"DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "XCODE_DEVELOPER_DIR_PATH",
+	"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES", "MAKEFILES",
+	"PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH",
+	"PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+}
+
+var scrubbedPrefixes = []string{"DYLD_", "LD_", "BASH_FUNC_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"}
+
+// Scrubbed reports whether the variable called name is withheld from a
+// program started outside the guard.
+func Scrubbed(name string) bool {
+	if slices.Contains(scrubbed, name) || name == "GIT_CONFIG_COUNT" {
+		return true
+	}
+	for _, prefix := range scrubbedPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // mainCheckout returns the main checkout of the project at root: root

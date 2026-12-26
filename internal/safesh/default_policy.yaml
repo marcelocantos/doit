@@ -20,26 +20,21 @@
 version: 1
 
 # Programs that start their own sandbox, which macOS refuses inside
-# another one. They run outside the kernel guard, logged. `program` is
-# the program file's absolute path: a name would match any file given
-# that name. `args`, when set, must be the first arguments.
-unguarded_programs:
-  - program: /usr/bin/swift
-    args: [build]
-    reason: SwiftPM starts its own sandbox
-  - program: /usr/bin/swift
-    args: [test]
-    reason: SwiftPM starts its own sandbox
-  - program: /usr/bin/swift
-    args: [run]
-    reason: SwiftPM starts its own sandbox
-  - program: /usr/bin/swift
-    args: [package]
-    reason: SwiftPM starts its own sandbox
-  - program: /usr/bin/sandbox-exec
-    reason: applies its own profile
-  - program: ~/.local/bin/codex
-    reason: sandboxes the commands it runs
+# another one. A program listed here runs outside the kernel guard,
+# logged, when it is the first word of a command (never behind env, nice
+# or another wrapper). `program` is the program file's absolute path: a
+# name would match any file given that name. `args`, when set, must be
+# the first arguments.
+#
+# The built-in list is empty, and every entry is a door: the program
+# runs with the whole account's write access, and so does everything it
+# starts. A program in a folder commands may write (~/.local/bin,
+# /opt/homebrew, ~/Library/Developer) is never let out, listed or not.
+# Before listing one, look for a way to run it inside the guard instead:
+# `swift build --disable-sandbox` (and test, run, package) turns off
+# SwiftPM's own sandbox, and the guard already fences it. Never list
+# /usr/bin/sandbox-exec: it applies whatever profile it is handed.
+unguarded_programs: []
 
 # Single commands, each in one project, that run outside the kernel
 # guard because they start their own sandbox. `project` is the main
@@ -53,9 +48,14 @@ unguarded_commands: []
 # The harness's own commands. With CLAUDE_CODE_SHELL_PREFIX set, Claude
 # Code runs its hooks and MCP servers through safesh too, each as one
 # string. A string listed here, byte for byte, is run by /bin/bash as it
-# is; any other is interpreted and guarded like an agent's command.
+# is, outside the guard; any other is interpreted and guarded like an
+# agent's command, which is what the built-in empty list gives every
+# hook and server. A listed command gets PATH=/usr/bin:/bin:/usr/sbin:/sbin
+# and no BASH_ENV or other loader variable, so name its program by
+# absolute path, and keep that program and every file it names out of
+# the folders commands may write (`safesh --check` says when one is not).
 # Example:
-#   - command: python3 ~/.claude/hooks/house-rules.py
+#   - command: /usr/bin/python3 /Users/me/.config/hooks/house-rules.py
 #     reason: house rules hook
 passthrough: []
 

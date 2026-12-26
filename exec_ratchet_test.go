@@ -76,20 +76,28 @@ var realExecution = map[string]string{
 	// safesh: every program goes through guardedOnly, which starts only
 	// what the shell put inside the kernel guard, under a policy that
 	// opens only the test's temporary folder.
-	"internal/safesh/guard_test.go:guardedOnly":                                 "starts only listed programs, only inside the kernel guard",
-	"internal/safesh/guard_test.go:wipeHelper":                                  "re-runs this test binary; removes only a stand-in home in the temporary folder",
-	"internal/safesh/guard_test.go:TestMain":                                    "the test binary as its own helper",
-	"internal/safesh/guard_test.go:TestStrayRemovalSeveralProcessesDown":        "this test binary, inside the guard, against a stand-in home",
-	"internal/safesh/guard_test.go:TestStrayRemovalFromOutsideAnyProject":       "this test binary, inside the guard, against a stand-in home",
-	"internal/safesh/guard_test.go:TestGuardLimitsOrdinaryPrograms":             "touch, cp, mv and xargs inside the guard, in the temporary folder",
-	"internal/safesh/guard_test.go:TestKeptFolderTakesWritesAndRefusesRemovals": "touch, mv and xargs rm inside the guard, at files the test made in its temporary folder",
-	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":                    "a fixed table of scripts over harmless programs, under bash and inside the guard",
-	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":                     "builtins only; guardedOnly with no program allowed",
+	"internal/safesh/guard_test.go:guardedOnly":                                       "starts only listed programs, only inside the kernel guard",
+	"internal/safesh/guard_test.go:wipeHelper":                                        "re-runs this test binary; removes only a stand-in home in the temporary folder",
+	"internal/safesh/guard_test.go:TestMain":                                          "the test binary as its own helper",
+	"internal/safesh/guard_test.go:TestStrayRemovalSeveralProcessesDown":              "this test binary, inside the guard, against a stand-in home",
+	"internal/safesh/guard_test.go:TestStrayRemovalFromOutsideAnyProject":             "this test binary, inside the guard, against a stand-in home",
+	"internal/safesh/guard_test.go:TestGuardLimitsOrdinaryPrograms":                   "touch, cp, mv and xargs inside the guard, in the temporary folder",
+	"internal/safesh/guard_test.go:TestKeptFolderTakesWritesAndRefusesRemovals":       "touch, mv and xargs rm inside the guard, at files the test made in its temporary folder",
+	"internal/safesh/guard_test.go:TestKernelKeepsGitObjectsAndTheWayToListedFolders": "rm, mv and xargs inside the guard, at files the test made in its temporary folder",
+	// safesh's real binary: a test build whose owner files are fixed to
+	// the test's temporary folder and whose folder list opens one canary
+	// folder there, so nothing it starts can write anywhere else.
+	"cmd/safesh/e2e_test.go:newRig":                                "go build of the test binary into the temporary folder",
+	"cmd/safesh/e2e_test.go:runPrefix":                             "the test build, whose policy opens only the canary folder",
+	"cmd/safesh/e2e_test.go:TestTheRealBinaryUnderTheLauncherName": "shells, touch, ls, ln and xargs through the test build, in the canary folder",
+	"cmd/safesh/e2e_test.go:TestLauncherPrintsCheckWarnings":       "the launcher script with a stand-in for claude that prints one line",
+	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":       "a fixed table of scripts over harmless programs, under bash and inside the guard",
+	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":        "builtins only; guardedOnly with no program allowed",
 }
 
 // execHelpers start whatever their caller passes, so a call to one counts
 // as starting a process.
-var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper"}
+var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper", "newRig", "runPrefix"}
 
 // containedHelpers may be called freely: they cannot reach the machine.
 var containedHelpers = []string{"syntaxOK", "traceErr"}
