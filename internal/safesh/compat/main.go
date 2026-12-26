@@ -74,8 +74,10 @@ func main() {
 	dir, err := os.MkdirTemp("", "safesh-compat")
 	check(err)
 	defer os.Remove(dir)
-	home, _ := os.UserHomeDir()
-	policy := safesh.DefaultPolicy(home)
+	home, err := safesh.AccountHome()
+	check(err)
+	policy, err := safesh.ParsePolicy(safesh.DefaultPolicyYAML, home)
+	check(err)
 	null, err := os.Open(os.DevNull)
 	check(err)
 
