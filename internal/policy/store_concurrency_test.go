@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -80,5 +81,42 @@ func TestStoreAppendProcessHelper(t *testing.T) {
 		if _, err := AppendEntries(path, []PolicyEntry{makeEntry(id, "go")}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// From origin/master (PR #48, Fable-5 finding F7, 🎯T44), kept when the two
+// histories were merged: writers in one process, released together, must
+// not drop each other's entries either.
+func TestAppendEntries_ConcurrentNoLostUpdates(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "learned-policy.yaml")
+
+	const n = 64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // release all goroutines together to maximise contention
+			entry := PolicyEntry{
+				ID:       fmt.Sprintf("entry-%d", i),
+				Decision: "deny",
+				Match:    MatchCriteria{Cap: "rm"},
+			}
+			if _, err := AppendEntries(path, []PolicyEntry{entry}); err != nil {
+				t.Errorf("AppendEntries %d: %v", i, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	got, err := LoadStore(path)
+	if err != nil {
+		t.Fatalf("LoadStore: %v", err)
+	}
+	if len(got) != n {
+		t.Fatalf("lost updates: persisted %d entries, want %d", len(got), n)
 	}
 }

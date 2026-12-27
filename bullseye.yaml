@@ -820,6 +820,7 @@ targets:
     status: achieved
     value: 13.0
     cost: 3.0
+    actual_cost: 4.0
     attestation: 'filler/safety-integrated: Execute and ExecuteStreaming share one guard that runs only on policy.Allow; a nil result is Escalate. Run against an export of master, TestExecuteFailsClosedWithoutL3 (L1 and L2, with and without retry, both modes), TestExecuteCompoundCommandFailsClosed, TestPolicyAndExecutionSeeSameCommand (Command evaluated, Args executed) and mcptools TestExecute_ElicitationErrorCreatesNoMarker all failed with exit 0 and the marker created; all pass on this branch (go test ./engine ./mcptools).'
     acceptance:
     - Execute and ExecuteStreaming return a non-zero exit with no command side effect whenever the policy result is not Allow (including Escalate at L1/L2 when L3 is disabled or nil)
@@ -837,6 +838,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 2.0
     attestation: 'filler/safety-integrated: the engine never issues tokens; Engine.IssueHumanApproval (called only after an affirmative elicitation) mints a single-use token bound to the exact command string, working directory, environment and timeout, and TokenStore rejects entries without human provenance. Against an export of master, TestEscalationCannotSelfApprove got an escalation token, replayed it and created its marker; it passes here. A valid token still never overrides a permanent L1 deny: with that check disabled, TestApprovalDoesNotOverridePermanentDeny ran an approved `rm -r -f *` and TestApprovalKeepsLaterPermanentStarlarkDeny ran past a non-bypassable Starlark rule. TestApprovalRunsOnceUnderConcurrency (16 callers, one run), TestHumanApprovalIsBoundToScope and TestTokenRequiresHumanProvenance pass.'
     acceptance:
     - evaluatePolicy rejects any approval token that lacks human-approval provenance
@@ -871,6 +873,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 3.0
     attestation: 'filler/safety-integrated: Logger.Log takes a sidecar file lock, re-reads the tail when another writer moved the file, and sets seq/prev_hash only after the write and fsync succeed; a partial append is truncated back, and if that rollback fails the logger refuses further appends. Failures reach the caller: a command that ran exits 2 with "doit: audit log …" in its stderr, refusals say the record is missing, an unauditable script approval is not granted, and the MCP result for a human decision is marked as an error. Against an export of master, TestLogFailedWritePreservesChain (retry got seq=3, want 2), TestConcurrentLoggersKeepOneChain (sequence gap) and TestExecuteSurfacesAuditWriteFailure (exit 0, empty stderr) failed; fix/doit-safety''s logger also fails TestConcurrentLoggersKeepOneChain. All pass here, with TestPartialAuditWriteRollsBack (short write, write error, sync error) and TestFailedRollbackIsReported.'
     acceptance:
     - Logger.Log persists the entry to disk before mutating l.seq/l.prevHash and leaves them unchanged on any write error
@@ -888,6 +891,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 3.0
     attestation: 'filler/safety-integrated: SaveStore, AppendEntries, UpdateEntry and DeleteEntry hold one advisory lock on a stable sidecar file (internal/filelock) across load and rename; human decisions get random IDs; L2 reload and publication happen under l2Mu, and doit_policy_delete reloads L2. Against an export of master: TestAppendEntriesConcurrent kept 1 of 32 entries, TestAppendEntriesAcrossProcesses (six processes released together) 10 of 48, TestRecordDecisionConcurrent 2 of 40. All pass here under go test -race. Not demonstrated by a failing test: the stale-snapshot ordering the serialised reload prevents (the assertion in TestRecordDecisionConcurrent did not fail in 30 runs with the reload unserialised).'
     acceptance:
     - All L2 store mutations hold a single lock across the LoadStore+SaveStore span, with an advisory file lock for cross-process safety
@@ -904,6 +908,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 2.0
     attestation: 'filler/safety-integrated: the engine pins an os.Root on the EvalSymlinks-resolved, host-configured project root; an MCP project_root is only an assertion that must resolve to it. Both the requested and the resolved name must be allowlisted, the file is opened non-blocking through the pinned root, and after the open every path component must still be a real directory and the final one the regular file held. Against an export of master, TestReadRepoFileRejectsSymlinkEscapes, TestReadRepoFile_SymlinkEscape (file and .doit directory), TestReadRepoFile_SymlinkToDisallowedFile and TestRepoReadRejectsAgentRoot returned the private data. Here they pass, and mutations show each added guard is needed: without the resolved-name check go.mod -> secret.txt is read; without the post-open check the swapped-symlink tests read through; without O_NONBLOCK a FIFO named go.mod blocks the reader.'
     acceptance:
     - ReadRepoFile calls EvalSymlinks and rejects any path resolving outside an EvalSymlinks'd project root
@@ -921,6 +926,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 2.0
     attestation: 'filler/safety-integrated: Evaluate (doit_dry_run) checks a token with TokenStore.Peek; only Execute spends it. Against an export of master, with a shim that issues the token through master''s TokenStore.Issue, TestEvaluatePreservesApprovalForExecute failed on the second dry run ("unknown or expired approval token"); here two dry runs allow, Execute and ExecuteStreaming each allow once and the replay is denied. TestEvaluateMismatchDoesNotSpendApproval: a dry run for another command neither allows nor spends the token.'
     acceptance:
     - The Evaluate/dry-run path does not consume approval tokens; consumption happens only on the real Execute path
@@ -937,6 +943,7 @@ targets:
     status: achieved
     value: 8.0
     cost: 3.0
+    actual_cost: 1.0
     attestation: 'filler/safety-integrated: ValidateApproval and doit_approve check the exact command with TokenStore.PeekCommand and do not spend the token. Against an export of master (token issued through master''s TokenStore.Issue), TestValidateApprovalThenExecute failed on its second check with "unknown or expired approval token"; here two checks pass, a check for another command fails, and Execute then allows and prints "approved". mcptools TestApprove_PreservesHumanApproval (raw whitespace kept) passes.'
     acceptance:
     - doit_approve uses a non-consuming check so the token survives to authorize the subsequent Execute
