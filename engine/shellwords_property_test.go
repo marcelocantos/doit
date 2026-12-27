@@ -479,6 +479,10 @@ func (tr *tracer) traceErr(t *testing.T, cmd string) ([]tracedRun, error) {
 		"PATH=" + tr.bin, "HOME=" + tr.home, recorderEnv + "=" + log,
 		"DOIT_TEST_HOME=" + tr.home, "TMPDIR=" + filepath.Dir(tr.log),
 		"R=rm", "D=/", "U=/usr", "S=-rf /", "E=", "Q=a b", "F=-rf",
+		// Each recorder is this binary. Built with -race it sleeps a second
+		// as it exits, per traced command: the property took over ten
+		// minutes so, against about half a minute without.
+		"GORACE=atexit_sleep_ms=0",
 	}
 	// Every process the command starts inherits one of these pipes (the
 	// grammar redirects at most one of stdout and stderr per command), so
