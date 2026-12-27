@@ -79,6 +79,7 @@ var realExecution = map[string]string{
 	"internal/safesh/guard_test.go:guardedOnly":                                                 "starts only listed programs, only inside the kernel guard",
 	"internal/safesh/guard_test.go:wipeHelper":                                                  "re-runs this test binary; removes only a stand-in home in the temporary folder",
 	"internal/safesh/guard_test.go:TestMain":                                                    "the test binary as its own helper",
+	"internal/safesh/guard_test.go:TestKernelMarksTheGuardAndNothingElse":                       "this test binary, which only tries to create two files that root alone could",
 	"internal/safesh/guard_test.go:TestStrayRemovalSeveralProcessesDown":                        "this test binary, inside the guard, against a stand-in home",
 	"internal/safesh/guard_test.go:TestStrayRemovalFromOutsideAnyProject":                       "this test binary, inside the guard, against a stand-in home",
 	"internal/safesh/guard_test.go:TestGuardLimitsOrdinaryPrograms":                             "touch, cp, mv and xargs inside the guard, in the temporary folder",

@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/marcelocantos/doit/internal/safesh"
@@ -33,8 +34,9 @@ func setup(t *testing.T, policy string) *fixture {
 		}
 	}
 	f := &fixture{dir: dir}
-	oldFile, oldPass, oldRun := filesRoot, passThrough, runShell
+	oldFile, oldPass, oldRun, oldMark := filesRoot, passThrough, runShell, markAnswers
 	filesRoot = dir
+	markAnswers = func(string, string) (string, error) { return "EPERM EACCES", nil }
 	passThrough = func(command string, env []string) error {
 		f.passed, f.passedEnv = append(f.passed, command), env
 		return nil
@@ -43,7 +45,7 @@ func setup(t *testing.T, policy string) *fixture {
 		f.interpreted = append(f.interpreted, src)
 		return 0
 	}
-	t.Cleanup(func() { filesRoot, passThrough, runShell = oldFile, oldPass, oldRun })
+	t.Cleanup(func() { filesRoot, passThrough, runShell, markAnswers = oldFile, oldPass, oldRun, oldMark })
 	return f
 }
 
@@ -195,5 +197,38 @@ func TestACommandCannotGrantItself(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Join(f.dir, "grants")); len(entries) != 0 {
 		t.Errorf("revoke left %d files", len(entries))
+	}
+}
+
+// `safesh --check` asks the kernel, inside the guard's own profile,
+// whether the guard carries the mark cv looks for, and warns when the
+// answer is any other: a job submitted from under such a guard would run
+// outside it.
+func TestCheckWarnsWhenTheGuardIsNotMarked(t *testing.T) {
+	// Nothing in this policy for --check to warn about but the mark.
+	setup(t, "version: 1\nlog: /nonexistent/safesh-test-log/safesh.jsonl\n")
+	if safesh.InsideGuard() {
+		t.Skip("inside another sandbox safesh applies no guard of its own, so --check has no mark to ask about")
+	}
+	var profiles []string
+	for answer, want := range map[string]int{
+		"EPERM EACCES":  0,
+		"EPERM created": 0, // root
+		"EPERM EPERM":   1, // the profile lacks the mark
+		"EACCES EACCES": 1, // the profile denies no write there
+		"":              1, // the question could not be put
+	} {
+		markAnswers = func(profile, _ string) (string, error) {
+			profiles = append(profiles, profile)
+			return answer, nil
+		}
+		if got := run([]string{"safesh", "--check"}); got != want {
+			t.Errorf("answers %q: --check returned %d, want %d", answer, got, want)
+		}
+	}
+	for _, profile := range profiles {
+		if !strings.Contains(profile, safesh.GuardMark) {
+			t.Errorf("--check asked inside a profile without the mark:\n%s", profile)
+		}
 	}
 }

@@ -180,7 +180,8 @@ a project, so git's own renames work there.
   what the loader allows and the owner should fix: the safesh binary, an
   unguarded program, the program of a project command, or the program
   or a file named by a pass-through command, in a folder commands may
-  write; a rule that can never apply; a grant it left out. It notes
+  write; a rule that can never apply; a grant it left out; a guard the
+  kernel does not mark for cv (see "cv jobs run under the guard"). It notes
   (status 0) what the owner should have in view: that a built-in default
   is in force because a file is missing, each thing that runs outside
   the guard and what it trusts, a projects folder that is itself a
@@ -458,17 +459,35 @@ daemon outside every sandbox, which is the 24 December class one hop
 removed, and the earlier trial steps made it worse by listing
 `[cv, -d, gate]` as an unguarded command. That entry is gone.
 
-How it works (merged to cv's local `master` on 27 December 2026; not
-released):
+How it works (merged to cv's local `master` on 27 December 2026, the
+mark on cv's branch `worker/guard-mark`; not released):
 
-- `cv -d` asks the kernel whether it is inside a sandbox. No variable is
-  consulted, so a guarded command cannot say otherwise. Two probes, and
-  either is enough: a create in `/var/db` answering EPERM instead of
-  EACCES (the probe safesh uses on itself), or
-  `/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true`
-  failing, which it does inside any sandbox that denies some file
-  write, also one that happens to allow `/private/var/db`. If it is,
-  the submission carries `guarded`, and the job's record keeps it.
+- `cv -d` asks the kernel whether it is inside safesh's guard, and not
+  some other sandbox. No variable is consulted, and macOS applies no
+  second sandbox inside a first, so a guarded command cannot get another
+  answer. cv tries to create two files in `/private/var/db`, a folder
+  only root can write, so nothing is created. Every safesh profile ends
+  its rules about creating with two lines: it denies
+  `/private/var/db/.cv-sandbox-probe` and allows
+  `/private/var/db/.safesh-guard`, whatever the folder list opens. Inside
+  the guard the kernel therefore answers EPERM (the sandbox refuses) for
+  the first and EACCES (the folder's owner refuses) for the second.
+  EPERM for both is another sandbox; EACCES for the first is none.
+  Only the first pair marks the job, and the job's record keeps the
+  mark. Any answer cv does not expect marks it too.
+- A sandbox that is not safesh's does not mark a job: Jevons's
+  `scripts/sandbox.py`, Codex's own sandbox, one that denies only the
+  network. Two cases follow from that and are accepted. A `sandbox.py`
+  target that safesh let out through an `unguarded_commands` entry
+  submits an unguarded job, as it does today. And a safesh that is
+  itself run inside another sandbox applies no guard of its own (the log
+  says `inherited`), so a job from there is not marked.
+- A safesh from before the mark answers like any other sandbox. cv
+  therefore asks the installed guard shell `safesh --guard-mark`
+  whenever it finds itself in an unmarked sandbox; if the shell does not
+  name the mark, cv guards the job anyway and says why. `safesh --check`
+  asks the kernel from inside its own profile at every session start and
+  warns if the two answers are not the pair above.
 - The mark only ever goes toward guarded. `cv -resume` from inside a
   sandbox carries the requester's state as the submission does, and a
   job resumed by a guarded requester is marked guarded from then on,
@@ -699,15 +718,13 @@ not start Claude and says why (exit 126).
 2. That ends the trial. Leave `~/.config/safesh` and the installed cv
    as they are. The deny rules of step 5 do no harm left in place.
 3. cv goes on marking jobs, so do not delete `~/.config/safesh` while
-   the new cv is installed. That cv marks a job submitted, resumed or
-   launched from inside **any** sandbox that denies something, not only
-   safesh's: from a command under Jevons's `scripts/sandbox.py`, for
-   one, or from Codex with its own sandbox on (cv 🎯T81). The mark stays on the
-   job for good. A marked job runs through
-   `~/.config/safesh/safesh`, and with that file gone it does not start:
-   `this job was submitted from inside a sandbox, so its commands must
-   run under the guard shell, and there is none at …`. Jobs submitted
-   from outside a sandbox are not affected.
+   a job that carries the mark may still be resumed. cv marks a job
+   submitted, resumed or launched from inside safesh's guard, and no
+   other sandbox's (cv 🎯T81). The mark stays on the job for good. A
+   marked job runs through `~/.config/safesh/safesh`, and with that file
+   gone it does not start: `this job was submitted from inside the
+   guard, so its commands must run under the guard shell, and there is
+   none at …`. Jobs submitted from outside the guard are not affected.
 4. To remove every trace, take cv back first: put the release before
    the guard at every `cv` on `PATH` (`which -a cv`), restart cvd
    (`svc restart cvd`), and check that `cv -d -- true` works. The older
@@ -982,7 +999,7 @@ Round 3 passed safesh for the one-worker trial with four conditions.
 
 | # | Condition | State |
 |---|---|---|
-| 1 | Find out who else the new cv would mark, before it is released | Tried with the new cv on its own state folder. Threads in T3 on Claude, Codex, Grok, Cursor and Antigravity run in no sandbox and are not marked. A command under Jevons's `scripts/sandbox.py` is marked, and one in Codex's own sandbox (workspace-write or read-only) is refused as guarded. None of the 11,077 cv jobs of the 30 days before came from either. The release waits for a decision: cv 🎯T81 |
+| 1 | Find out who else the new cv would mark, before it is released | Tried with the new cv on its own state folder. Threads in T3 on Claude, Codex, Grok, Cursor and Antigravity run in no sandbox and are not marked. A command under Jevons's `scripts/sandbox.py` is marked, and one in Codex's own sandbox (workspace-write or read-only) is refused as guarded. None of the 11,077 cv jobs of the 30 days before came from either. Decided: only safesh's guard marks a job. Built on cv's branch `worker/guard-mark` and here (`GuardMark` in `internal/safesh/profile.go`), tried from all of these again, and not released: it has its own review first (cv 🎯T81) |
 | 2 | `never_remove` misses state of the same class | Added, with a sweep for more: `default_folders.yaml` |
 | 3 | Three lines for the trial worker's brief | In step 7 of "Enabling the one-worker trial" |
 | 4 | Every `cv` on `PATH` and cvd are replaced together | Not done; after the release |
@@ -999,5 +1016,5 @@ Its findings, all low, are not fixed:
 | A guarded `cv -resume` marks other people's jobs, and the log gives the wrong reason | cv 🎯T82 |
 | cv's baseline write follows a link at the file | cv 🎯T83 |
 | A guarded process can talk to `cvd.sock` itself | cv 🎯T84 |
-| cv's comment on a sandbox that denies only the network is wrong: such a caller is marked | cv 🎯T85 |
+| cv's comment on a sandbox that denies only the network is wrong: such a caller is marked | cv 🎯T85; with cv's branch `worker/guard-mark` such a caller is not marked, and a test holds it |
 | cv starts `open` by `PATH` | cv 🎯T86 |

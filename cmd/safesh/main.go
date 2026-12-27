@@ -18,6 +18,7 @@
 //	safesh --grants                     list the grants in force
 //	safesh --revoke --path P            take a grant back
 //	safesh --may-write PATH...          would the policy let a command write here?
+//	safesh --guard-mark                 print the file that marks the guard for cv
 package main
 
 import (
@@ -26,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -57,6 +59,35 @@ var passThrough = func(command string, env []string) error {
 // runShell interprets a command. A test replaces it.
 var runShell = safesh.Run
 
+// guardAnswersFlag makes safesh print what the kernel says to the two
+// questions of safesh.GuardMark, and nothing else. `safesh --check` runs
+// itself with it inside the guard's own profile.
+const guardAnswersFlag = "--guard-mark-answers"
+
+// markAnswers starts self inside profile and returns the kernel's two
+// answers as that process got them. A test replaces it.
+var markAnswers = func(profile, self string) (string, error) {
+	out, err := exec.Command(safesh.SandboxExec, "-p", profile, self, guardAnswersFlag).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// markFault says what is wrong with the guard's mark, or "" when a
+// program inside the guard gets the two answers cv takes for safesh's.
+// With any other answer cv would hand a job submitted from under safesh
+// to its daemon unmarked, and the job would run outside the guard.
+func markFault(policy *safesh.Policy, self string) string {
+	got, err := markAnswers(policy.Profile(nil), self)
+	if err == nil && (got == "EPERM EACCES" || got == "EPERM created") {
+		return ""
+	}
+	if err != nil {
+		got = strings.TrimSpace(got + " (" + err.Error() + ")")
+	}
+	return fmt.Sprintf("the kernel does not mark this guard for cv: creating %s and %s inside it answered %q, not \"EPERM EACCES\". "+
+		"A job that a command under safesh submits with cv -d would run outside the guard; do not use cv from under safesh until this is fixed",
+		safesh.GuardProbe, safesh.GuardMark, got)
+}
+
 func main() { os.Exit(run(os.Args)) }
 
 func run(argv []string) int {
@@ -83,6 +114,17 @@ func run(argv []string) int {
 	}
 	if len(args) == 1 && args[0] == "--default-folders" {
 		os.Stdout.Write(safesh.DefaultFoldersYAML)
+		return 0
+	}
+	// Answered before the owner's files are read, so cv can ask a safesh
+	// whose policy is faulty, and from inside any sandbox.
+	if len(args) == 1 && args[0] == "--guard-mark" {
+		fmt.Println(safesh.GuardMark)
+		return 0
+	}
+	if len(args) == 1 && args[0] == guardAnswersFlag {
+		probe, mark := safesh.GuardAnswers()
+		fmt.Println(probe, mark)
 		return 0
 	}
 	home, err := safesh.AccountHome()
@@ -282,6 +324,13 @@ func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) 
 		fmt.Println("note: this check ran inside a sandbox; programs would inherit that one and get no guard of safesh's own")
 	}
 	report := policy.Check(self, os.Getenv("PATH"))
+	// Inside another sandbox no guard of safesh's own is applied, so
+	// there is no mark to check: the note above says so.
+	if !inherited {
+		if fault := markFault(policy, self); fault != "" {
+			report.Warnings = append(report.Warnings, fault)
+		}
+	}
 	for _, n := range report.Notes {
 		fmt.Println("note:", n)
 	}

@@ -182,6 +182,38 @@ func TestRemoveScope(t *testing.T) {
 	}
 }
 
+// The two rules that mark the guard for cv follow the folders in every
+// profile, and every rule after them is about removing only. So no
+// folder list, scope or grant can change what the kernel answers when a
+// program tries to create either file: not even one that opens the
+// folder the mark is in.
+func TestEveryProfileCarriesTheGuardMark(t *testing.T) {
+	w := newWorld(t)
+	mark := "(deny file-write* (literal \"" + GuardProbe + "\"))\n" +
+		"(allow file-write-create file-write-unlink (literal \"" + GuardMark + "\"))\n"
+	wide := *w.policy
+	wide.Temp = append(slices.Clone(wide.Temp), "/private/var", filepath.Dir(GuardMark))
+	for name, profile := range map[string]string{
+		"no scope":          w.policy.Profile(nil),
+		"a project":         w.policy.Profile([]string{w.projA}),
+		"the mark's folder": wide.Profile([]string{filepath.Dir(GuardMark)}),
+	} {
+		before, after, found := strings.Cut(profile, mark)
+		if !found {
+			t.Errorf("%s: the profile lacks the guard mark:\n%s", name, profile)
+			continue
+		}
+		if !strings.Contains(before, "(allow file-write* (subpath ") {
+			t.Errorf("%s: the guard mark comes before the folders, which could then change it:\n%s", name, profile)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(after), "\n") {
+			if !strings.HasPrefix(line, "(deny file-write-unlink ") && !strings.HasPrefix(line, "(allow file-write-unlink ") {
+				t.Errorf("%s: a rule after the guard mark is about more than removing:\n%s", name, line)
+			}
+		}
+	}
+}
+
 func TestProfileDeniesFirstThenAllows(t *testing.T) {
 	w := newWorld(t)
 	profile := w.policy.Profile([]string{w.projA})

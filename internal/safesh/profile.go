@@ -52,6 +52,33 @@ func pattern(path string) string {
 	return b.String()
 }
 
+// GuardMark and GuardProbe are how a program asks the kernel whether it
+// is inside safesh's guard, and not some other sandbox. cv asks before it
+// hands a job to its daemon, which runs outside every sandbox: a job
+// submitted from inside the guard must stay inside it (cv guard.go).
+//
+// Both are files in a folder only root can write, so nothing is created
+// by trying. Every profile denies creating GuardProbe and allows
+// creating GuardMark, whatever the folder list says: the two rules follow
+// the folders, and no rule after them is about creating. Inside the guard the
+// kernel therefore refuses the first as the sandbox does (EPERM) and the
+// second as the folder's owner does (EACCES). No other sandbox on this
+// machine allows a write to GuardMark, and a process cannot change the
+// answer: macOS applies no second sandbox inside a first, and no
+// variable is consulted.
+//
+// Removing GuardMark is allowed too, for root alone: root is the one
+// account that can create it, and a file left there would answer for
+// every sandbox afterwards.
+//
+// The two paths are part of what safesh and cv agree on. `safesh
+// --guard-mark` prints GuardMark, so cv can tell a safesh that carries
+// the mark from an older one that does not.
+const (
+	GuardMark  = "/private/var/db/.safesh-guard"
+	GuardProbe = "/private/var/db/.cv-sandbox-probe"
+)
+
 // objectName matches the rest of a loose object's name after its
 // two-character folder: 38 hexadecimal digits or more (SHA-1, SHA-256).
 var objectName = strings.Repeat("[0-9a-f]", 38) + "[0-9a-f]*"
@@ -66,7 +93,8 @@ var objectName = strings.Repeat("[0-9a-f]", 38) + "[0-9a-f]*"
 // listed folder and each folder on the way to one (which could
 // otherwise be renamed away whole, taking a projects folder inside a
 // state folder with it), and for the objects of every repository under
-// a projects folder. Later rules win.
+// a projects folder. Later rules win. Straight after the folders come the
+// two rules that mark the guard for cv (GuardMark).
 func (p *Policy) Profile(scope []string) string {
 	var b strings.Builder
 	sub := func(paths []string) {
@@ -80,6 +108,11 @@ func (p *Policy) Profile(scope []string) string {
 	b.WriteString("(allow file-write*")
 	sub(p.roots())
 	b.WriteString(")\n")
+	// The guard's mark (GuardMark). After the folders, so none of them
+	// can change either answer; every rule below is about removing and
+	// renaming only, and the two questions are about creating.
+	b.WriteString("(deny file-write* (literal " + quote(GuardProbe) + "))\n")
+	b.WriteString("(allow file-write-create file-write-unlink (literal " + quote(GuardMark) + "))\n")
 	if len(p.Projects) > 0 {
 		b.WriteString("(deny file-write-unlink")
 		sub(p.Projects)

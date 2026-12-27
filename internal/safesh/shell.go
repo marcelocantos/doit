@@ -458,6 +458,30 @@ func InsideGuard() bool {
 	return errors.Is(err, syscall.EPERM)
 }
 
+// GuardAnswers puts the two questions of GuardMark to the kernel, as cv
+// does, and returns what it said to each: "EPERM" when the sandbox
+// refused, "EACCES" when the folder's owner did, "created" when the file
+// was made (root only; it is removed again), or the error's own text.
+// Inside safesh's guard the answers are EPERM for GuardProbe and EACCES
+// for GuardMark.
+func GuardAnswers() (probe, mark string) {
+	answer := func(path string) string {
+		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0o600)
+		switch {
+		case err == nil:
+			syscall.Close(fd)
+			syscall.Unlink(path)
+			return "created"
+		case errors.Is(err, syscall.EPERM):
+			return "EPERM"
+		case errors.Is(err, syscall.EACCES):
+			return "EACCES"
+		}
+		return err.Error()
+	}
+	return answer(GuardProbe), answer(GuardMark)
+}
+
 // harness names the agent harness from its environment, for the log.
 func harness(env []string) string {
 	for _, kv := range env {

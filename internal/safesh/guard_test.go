@@ -32,10 +32,16 @@ import (
 const (
 	wipeEnv  = "SAFESH_TEST_WIPE"
 	depthEnv = "SAFESH_TEST_DEPTH"
+	markEnv  = "SAFESH_TEST_MARK"
 	marker   = "/safesh-canary-home"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(markEnv) != "" {
+		// Two files only root could create; see GuardAnswers.
+		fmt.Println(GuardAnswers())
+		os.Exit(0)
+	}
 	if target := os.Getenv(wipeEnv); target != "" {
 		os.Exit(wipeHelper(target))
 	}
@@ -81,6 +87,42 @@ func guardedOnly(t *testing.T, programs ...string) interp.ExecHandlerFunc {
 			return interp.ExitStatus(125)
 		}
 		return real(ctx, args)
+	}
+}
+
+// The kernel's own answers. Inside the guard a program is refused the
+// probe by the sandbox and the mark by the folder's owner, which is the
+// pair cv takes for safesh. Outside every sandbox the owner refuses
+// both, and inside a sandbox that is not safesh's (jevons
+// scripts/sandbox.py and Codex's are of this shape) the sandbox does.
+func TestKernelMarksTheGuardAndNothingElse(t *testing.T) {
+	skipIfNested(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root can create both files; the answers differ")
+	}
+	w := newWorld(t)
+	answers := func(profile string) string {
+		cmd := exec.Command(os.Args[0])
+		if profile != "" {
+			cmd = exec.Command(SandboxExec, "-p", profile, os.Args[0])
+		}
+		cmd.Env = append(os.Environ(), markEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("asking the kernel: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	for _, c := range []struct{ name, profile, want string }{
+		{"safesh's guard", w.policy.Profile(nil), "EPERM EACCES"},
+		{"safesh's guard, a project in scope", w.policy.Profile([]string{w.projA}), "EPERM EACCES"},
+		{"no sandbox", "", "EACCES EACCES"},
+		{"another sandbox that denies writes", "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"" + w.tmp + "\"))", "EPERM EPERM"},
+		{"a sandbox that denies only the network", "(version 1)(allow default)(deny network*)", "EACCES EACCES"},
+	} {
+		if got := answers(c.profile); got != c.want {
+			t.Errorf("%s: the kernel answered %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

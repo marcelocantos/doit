@@ -145,6 +145,11 @@ func TestLauncherPrintsCheckWarnings(t *testing.T) {
 	if !strings.Contains(errs.String(), "warning: /nonexistent/safesh-test/selfbox") {
 		t.Errorf("the launcher hid the warning:\n%s", errs.String())
 	}
+	// The real --check asked the real kernel, inside the real profile,
+	// and the guard carries the mark cv looks for.
+	if strings.Contains(errs.String(), "does not mark this guard") {
+		t.Errorf("the guard of the real binary is not marked for cv:\n%s", errs.String())
+	}
 }
 
 // Round 2, finding 4: a refusal in a shell the command started is the
