@@ -765,8 +765,8 @@ project, nothing in the projects folder is lost at all.
 
 The review found safesh not ready for its trial. Each finding was
 checked against the code; all ten were real. Fix commit for 1 to 5 and
-7 to 10: `b4aa9c4` on `feat/safe-shell`. Finding 6 is cv commit
-`a48aae1` on branch `guarded-jobs`.
+7 to 10: `b4aa9c4` on `feat/safe-shell`. Finding 6 is the one commit on
+cv's branch `guarded-jobs`.
 
 | # | Finding | What was done | Canary |
 |---|---|---|---|
