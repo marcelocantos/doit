@@ -209,7 +209,8 @@ func (s *shell) deliver(message string) {
 	if !SendRefusal(s.o.Report, message) {
 		after := "  safesh stopped this command line here: the rest of it did not run.\n"
 		if s.ended.Load() {
-			after = "  This was in work the command line left running, after its status was given. safesh stopped all of it.\n"
+			after = "  This was in work the command line left running, after its status was given. safesh stopped that work;\n" +
+				"  a program started inside a nested shell may still be running.\n"
 		}
 		fmt.Fprint(s.o.Stderr, message+after)
 	}

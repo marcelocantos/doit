@@ -253,9 +253,11 @@ at that moment:
 
 When a held file may no longer be written, the line is stopped there,
 with a refusal: safesh points its own descriptor at nothing and
-interrupts the programs it started (they are killed two seconds later if
-still there). So `server >granted/log 2>&1 &` is stopped when the grant
-of that folder ends.
+interrupts the programs it started directly (they are killed two seconds
+later if still there). So `server >granted/log 2>&1 &` is stopped when
+the grant of that folder ends. A program started inside a nested shell
+(`bash script.sh`, `sh -c …`) may outlive the stop and keep writing, so
+a stop is not proof that nothing writes any more.
 
 Not judged again:
 
@@ -264,7 +266,8 @@ Not judged again:
   changed from outside. Where no held file points there (a server,
   a `python3` loop or `dd` that opened the path itself), it writes on;
 - what a program started is its own: stopping the line interrupts the
-  program safesh started, not that program's children, and one that was
+  program safesh started, not that program's children (a nested shell's
+  script and programs included), and one that was
   handed a redirected file and outlives its parent (`env sh -c 'daemon &'
   >f`) keeps it;
 - a loop that only starts programs, with nothing held, is not stopped:
@@ -455,9 +458,10 @@ Exit status 126, always: also when the refused step was inside `( … )`,
 `$( … )`, a pipeline, `… &` or `… || true`, where a shell would carry on
 or report some other status. The message goes to safesh's own standard
 error, so `2>/dev/null` on the command does not hide it. A refusal ends
-the whole command line (nothing more is started or opened, and programs
-still running are stopped), because what follows was written expecting
-the refused step to have happened.
+the whole command line (safesh starts and opens nothing more for it, and
+stops the programs it started directly that are still running; one started
+inside a nested shell may outlive the stop), because what follows was
+written expecting the refused step to have happened.
 
 The same holds when the refused step is in a shell the command started
 (`bash -c 'rm -f <protected>' 2>/dev/null; echo AFTER`, `bash script.sh`,

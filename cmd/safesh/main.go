@@ -479,8 +479,9 @@ func grant(revoke bool, args []string, files safesh.Files, home string, policy *
 			return 1
 		}
 		fmt.Println("New programs and new redirections are refused from now, and a command line that holds a file open there\n" +
-			"is stopped, with the programs it started. A program already running keeps the kernel profile it started\n" +
-			"with until it exits (sandbox-exec cannot change it): stop it if it must not write.")
+			"is stopped, with the programs safesh started directly; one started inside a nested shell may outlive\n" +
+			"the stop. A program still running keeps the kernel profile it started with until it exits\n" +
+			"(sandbox-exec cannot change it): stop it if it must not write.")
 		return 0
 	}
 	if *reason == "" || *by == "" || *minutes <= 0 {

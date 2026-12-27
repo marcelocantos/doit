@@ -130,7 +130,8 @@ func (s *shell) tellNotices() {
 		said[n.Refused] = true
 		fmt.Fprintf(s.o.Stderr, "safesh: note: work that a command line of this session left running was refused after that line had returned\n"+
 			"  (%s, in %s, command: %q):\n%s"+
-			"  safesh stopped that work there. This is about that earlier line, not the one running now.\n",
+			"  safesh stopped that work there; a program started inside a nested shell may still be running.\n"+
+			"  This is about that earlier line, not the one running now.\n",
 			n.Time, n.Dir, n.Command, n.Refused)
 	}
 }
