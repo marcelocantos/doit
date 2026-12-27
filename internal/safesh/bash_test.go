@@ -141,7 +141,8 @@ func TestAgentShellMatchesBash(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var out, errs bytes.Buffer
+		// Programs write at once, each through a copier of its own.
+		var out, errs syncBuffer
 		status := Run(context.Background(), c.script, Options{
 			Policy: &Policy{Home: filepath.Dir(ourDir), Temp: []string{ourDir}},
 			Dir:    ourDir, Env: env, Stdin: null, Stdout: &out, Stderr: &errs, Quiet: true,
@@ -162,7 +163,7 @@ func TestKnownGapsStillDiffer(t *testing.T) {
 	skipIfNested(t)
 	for _, c := range knownGaps {
 		dir := realPath(t.TempDir())
-		var out, errs bytes.Buffer
+		var out, errs syncBuffer
 		Run(context.Background(), c.script, Options{
 			Policy: &Policy{Home: filepath.Dir(dir), Temp: []string{dir}}, Dir: dir,
 			Env: []string{"PATH=/usr/bin:/bin"}, Stdout: &out, Stderr: &errs, Quiet: true,
