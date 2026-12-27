@@ -76,10 +76,10 @@ func TestEvaluateWithEvidenceCascade(t *testing.T) {
 	}
 }
 
-// TestEvaluateWithEvidenceDisabledL3 verifies that when L3 is not
-// involved (retry bypass), evidence is nil.
-func TestEvaluateWithEvidenceDisabledL3(t *testing.T) {
-	mock := &mockPrompter{}
+// A request with Retry set is judged like any other, and the judgement
+// leaves its evidence.
+func TestEvaluateWithEvidenceUnderRetry(t *testing.T) {
+	mock := &mockPrompter{response: `{"decision":"deny","reasoning":"destroys everything"}`}
 	l3 := NewLevel3(mock)
 
 	result, ev := l3.EvaluateWithEvidence(context.Background(), &Request{
@@ -87,14 +87,11 @@ func TestEvaluateWithEvidenceDisabledL3(t *testing.T) {
 		Retry:   true,
 	}, nil, 0)
 
-	if result.Decision != Allow {
-		t.Errorf("decision = %v, want Allow (retry bypass)", result.Decision)
+	if result.Decision != Deny {
+		t.Errorf("decision = %v, want Deny", result.Decision)
 	}
-	if ev != nil {
-		t.Errorf("expected nil CascadeEvidence for retry bypass, got %+v", ev)
-	}
-	if mock.called {
-		t.Error("Prompt should not be called on retry")
+	if ev == nil || ev.Fast == nil {
+		t.Errorf("no evidence for the model's decision: %+v", ev)
 	}
 }
 
