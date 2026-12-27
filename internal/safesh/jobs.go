@@ -242,7 +242,64 @@ func (s *shell) jobArgs(args []string) []string {
 var (
 	processID = regexp.MustCompile(`^-?[0-9]+$`)
 	jobName   = regexp.MustCompile(`^g[0-9]+$`)
+	// killNumber is what /bin/kill reads as a number, spaces before it
+	// taken off.
+	killNumber = regexp.MustCompile(`^[+-]?[0-9]+$`)
 )
+
+// signalRefusal judges a kill, the builtin or the program, by its words.
+// A process may be named by its ID. A process group may be signalled
+// only where this command line started it, and every process never.
+func (s *shell) signalRefusal(args []string) *Refusal {
+	rest, signal := args[1:], ""
+	if len(rest) > 0 && len(rest[0]) > 1 && rest[0][0] == '-' && rest[0] != "--" {
+		switch signal = rest[0]; signal {
+		case "-l", "-L":
+			return nil
+		case "-s", "-n":
+			rest = rest[min(2, len(rest)):]
+		default:
+			rest = rest[1:]
+		}
+	}
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	refusal := func(target, why string) *Refusal {
+		return &Refusal{Op: "signal", Path: target, Why: why,
+			Instead: `Name the processes one by one: kill PID, kill "$!" after starting each, or kill %1. A group may be signalled ` +
+				"only by the command line that started the job leading it: kill -- -$!."}
+	}
+	const everything = "-1 stands for every process of this account: the owner's apps, this session and every other agent's."
+	// Alone it is read as a signal and nothing is sent; it is refused
+	// too, being what is left of a kill of everything.
+	if signal == "-1" && len(rest) == 0 {
+		return refusal("-1", everything)
+	}
+	for _, target := range rest {
+		word := strings.TrimLeft(target, " \t\n\v\f\r")
+		if !killNumber.MatchString(word) {
+			continue // a job, or a word kill rejects
+		}
+		switch n, err := strconv.ParseInt(word, 10, 32); {
+		case err != nil:
+			return refusal(target, "It is too large to be a process ID, and kill would cut it down to another number, which can be -1.")
+		case n > 0:
+		case n == -1:
+			return refusal(target, everything)
+		case n == 0:
+			return refusal(target, "0 stands for the process group safesh itself runs in, which this command line did not start and which may hold the harness and other work.")
+		default:
+			s.mu.Lock()
+			_, ours := s.jobOfPID[strconv.FormatInt(-n, 10)]
+			s.mu.Unlock()
+			if !ours {
+				return refusal(target, "It is a process group this command line did not start.")
+			}
+		}
+	}
+	return nil
+}
 
 // killArgs gives a kill of process IDs, which the library's builtin does
 // not take, to /bin/kill. A kill of jobs alone stays with the builtin.

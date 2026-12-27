@@ -30,6 +30,30 @@ var sessionVars = []string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CURSOR_
 // enough about to be told apart.
 const noSession = "no-session"
 
+// noticeKept is how long a notice waits for its session to run another
+// command line.
+const noticeKept = 7 * 24 * time.Hour
+
+// session is the key of the session this shell works for: the one it was
+// handed, or else its environment's.
+func (s *shell) session() string {
+	if s.o.From.Session != "" {
+		return fileSafe(s.o.From.Session)
+	}
+	return sessionKey(s.o.Env)
+}
+
+// fileSafe makes a session's name one that is a file name.
+func fileSafe(value string) string {
+	key := strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			return r
+		}
+		return '-'
+	}, value)
+	return key[:min(len(key), 128)]
+}
+
 // sessionKey names the session env belongs to, as a file name.
 func sessionKey(env []string) string {
 	for _, name := range sessionVars {
@@ -38,13 +62,7 @@ func sessionKey(env []string) string {
 			if !ok || value == "" {
 				continue
 			}
-			key := strings.Map(func(r rune) rune {
-				if r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
-					return r
-				}
-				return '-'
-			}, value)
-			return key[:min(len(key), 128)]
+			return fileSafe(value)
 		}
 	}
 	return noSession
@@ -74,10 +92,11 @@ func (s *shell) leaveNotice(message string) {
 	if err != nil {
 		return
 	}
-	file := noticeFile(s.o.Log.Path, sessionKey(s.o.Env))
+	file := noticeFile(s.o.Log.Path, s.session())
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return
 	}
+	pruneNotices(filepath.Dir(file))
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return
@@ -91,7 +110,7 @@ func (s *shell) tellNotices() {
 	if !s.o.TellLate || s.o.Log == nil || s.o.Log.Path == "" {
 		return
 	}
-	file := noticeFile(s.o.Log.Path, sessionKey(s.o.Env))
+	file := noticeFile(s.o.Log.Path, s.session())
 	// Taken by renaming, so that of two command lines only one says it.
 	taken := file + "." + strconv.Itoa(os.Getpid())
 	if os.Rename(file, taken) != nil {
@@ -102,14 +121,31 @@ func (s *shell) tellNotices() {
 	if err != nil {
 		return
 	}
+	said := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
 		var n notice
-		if json.Unmarshal([]byte(line), &n) != nil || n.Refused == "" {
+		if json.Unmarshal([]byte(line), &n) != nil || n.Refused == "" || said[n.Refused] {
 			continue
 		}
+		said[n.Refused] = true
 		fmt.Fprintf(s.o.Stderr, "safesh: note: work that a command line of this session left running was refused after that line had returned\n"+
 			"  (%s, in %s, command: %q):\n%s"+
 			"  safesh stopped that work there. This is about that earlier line, not the one running now.\n",
 			n.Time, n.Dir, n.Command, n.Refused)
+	}
+}
+
+// pruneNotices removes, from safesh's own folder of notices, those whose
+// session has not come for them in noticeKept.
+func pruneNotices(folder string) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err == nil && info.Mode().IsRegular() && strings.Contains(e.Name(), ".jsonl") && time.Since(info.ModTime()) > noticeKept {
+			os.Remove(filepath.Join(folder, e.Name()))
+		}
 	}
 }

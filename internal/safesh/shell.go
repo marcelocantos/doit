@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 	"mvdan.cc/sh/v3/syntax"
@@ -75,6 +74,9 @@ type Options struct {
 	// TellLate says the refusals that came after earlier command lines
 	// of this session had returned. See late.go.
 	TellLate bool
+	// From is what a shell a command started was handed by the one that
+	// started it. See nested.go.
+	From Handover
 }
 
 type shell struct {
@@ -105,18 +107,22 @@ type shell struct {
 
 	mu    sync.Mutex
 	hints []string // paths a failed program named that its guard denies
-	// held is each file safesh has opened for writing, by what it is,
-	// with the path that was judged. A redirection stays open after the
-	// policy that allowed it has gone; see recheckHeld.
-	held map[fileID]string
+	// held is each file held for writing, and pruneAt the length at
+	// which closed ones are next dropped; see clock.go.
+	held    []*holding
+	pruneAt int
+	// said are the refusals already made known, each said once.
+	said map[string]bool
+	// judging lets one judgement of the held files run at a time; lost,
+	// under it, says one of them was refused.
+	judging sync.Mutex
+	lost    bool
 
 	// What a command line with background jobs needs; see jobs.go.
 	funcs    map[string]bool
 	slots    map[uint]*jobSlot
 	jobOfPID map[string]string
 }
-
-type fileID struct{ dev, ino uint64 }
 
 // PrefixName is the name safesh takes the form of
 // CLAUDE_CODE_SHELL_PREFIX under: its one argument is the command.
@@ -199,68 +205,17 @@ func (s *shell) policy(dir string) (*Policy, bool) {
 	}
 	pol, err := s.o.Watch.Current()
 	if err != nil {
-		s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Op: "policy", Why: err.Error(), Harness: harness(s.o.Env)})
-		s.deliver(fmt.Sprintf("safesh: REFUSED: the owner's policy files changed and cannot be used now, so nothing more is allowed.\n"+
-			"  %v\n  Do not retry; tell the owner.\n", err))
+		s.unusable(dir, err)
 		return nil, false
 	}
 	return pol, true
 }
 
-// recheckHeld judges again the output streams that are files safesh
-// opened, before something writes through them: the policy that allowed
-// the redirection may be gone, and a loop writes through one for as long
-// as it runs. It costs nothing until safesh has opened a file.
-func (s *shell) recheckHeld(ctx context.Context) bool {
-	s.mu.Lock()
-	n := len(s.held)
-	s.mu.Unlock()
-	if s.o.Watch == nil || n == 0 {
-		return true
-	}
-	hc := interp.HandlerCtx(ctx)
-	pol, ok := s.policy(hc.Dir)
-	if !ok {
-		return false
-	}
-	if pol == s.o.Policy {
-		return true // nothing has changed since the start
-	}
-	for _, stream := range []io.Writer{hc.Stdout, hc.Stderr} {
-		f, ok := stream.(*os.File)
-		if !ok {
-			continue
-		}
-		var st unix.Stat_t
-		if unix.Fstat(int(f.Fd()), &st) != nil {
-			continue
-		}
-		s.mu.Lock()
-		path, held := s.held[fileID{uint64(st.Dev), uint64(st.Ino)}]
-		s.mu.Unlock()
-		if !held {
-			continue
-		}
-		if r := pol.CheckWrite(path); r != nil {
-			s.refuse(hc.Dir, r, "write through an open redirection to "+path, nil)
-			return false
-		}
-	}
-	return true
-}
-
-// hold records a file opened for writing, under the path judged.
-func (s *shell) hold(f *os.File, path string) {
-	var st unix.Stat_t
-	if s.o.Watch == nil || unix.Fstat(int(f.Fd()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.held == nil {
-		s.held = map[fileID]string{}
-	}
-	s.held[fileID{uint64(st.Dev), uint64(st.Ino)}] = path
+// unusable refuses because the owner's files cannot be used.
+func (s *shell) unusable(dir string, err error) {
+	s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Op: "policy", Why: err.Error(), Harness: harness(s.o.Env)})
+	s.deliver(fmt.Sprintf("safesh: REFUSED: the owner's policy files changed and cannot be used now, so nothing more is allowed.\n"+
+		"  %v\n  Do not retry; tell the owner.\n", err))
 }
 
 // failureNote is the line added after a guarded program fails saying the
@@ -389,6 +344,17 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func(), r
 	// Cancelled by a refusal or by the caller's ctx. Both stop what the
 	// line left running; the end of the line does not.
 	ctx, s.stop = context.WithCancel(ctx)
+	// The files handed down by the shell that started this one, which it
+	// opened, are held here too; neither has been judged here yet.
+	for _, given := range []struct {
+		stream io.Writer
+		path   string
+	}{{o.Stdout, o.From.Stdout}, {o.Stderr, o.From.Stderr}} {
+		if f, ok := given.stream.(*os.File); ok && given.path != "" {
+			s.hold(f, given.path, nil)
+		}
+	}
+	end := s.keepJudging()
 	err = r.Run(ctx, file)
 	background := make(chan struct{})
 	go func() {
@@ -403,6 +369,7 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func(), r
 	}
 	rest = func() {
 		wait()
+		end()
 		s.scratch.finish()
 		s.stop()
 	}
@@ -445,14 +412,15 @@ var printfPrecision = regexp.MustCompile(`%[-+ 0#]*[0-9*]*\.[0-9*]*[a-zA-Z]`)
 
 // call sees every simple command, builtins included, after expansion.
 func (s *shell) call(ctx context.Context, args []string) ([]string, error) {
-	pos := interp.HandlerCtx(ctx).Pos
+	hc := interp.HandlerCtx(ctx)
+	pos := hc.Pos
+	// Every command, builtin or program, may write through what it was
+	// given, so what is held is judged again first.
+	if !s.judgeHeld(hc.Dir) {
+		return nil, errRefused
+	}
 	if args[0] == jobCommand && len(args) == 3 {
 		return []string{"echo", s.jobPID(ctx, args[1], args[2])}, nil
-	}
-	// Every command, builtin or program, may write through what it was
-	// given, so each is judged again first.
-	if !s.recheckHeld(ctx) {
-		return nil, errRefused
 	}
 	args, err := s.builtin(ctx, args)
 	// A job's "program" that turns out to be a builtin or a function
@@ -492,6 +460,10 @@ func (s *shell) builtin(ctx context.Context, args []string) ([]string, error) {
 		}
 		switch {
 		case args[0] == "kill" && !s.funcs["kill"]:
+			if r := s.signalRefusal(args); r != nil {
+				s.refuse(interp.HandlerCtx(ctx).Dir, r, strings.Join(args, " "), args)
+				return nil, errRefused
+			}
 			return killArgs(args), nil
 		case args[0] == "wait" || args[0] == "disown":
 			return s.jobArgs(args), nil
@@ -584,7 +556,7 @@ func (s *shell) open(ctx context.Context, path string, flag int, perm os.FileMod
 		s.refuse(hc.Dir, r, "> "+path, nil)
 		return nil, errRefused
 	}
-	s.hold(f, got)
+	s.hold(f, got, pol)
 	if flag&os.O_TRUNC != 0 {
 		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
 			if err := f.Truncate(0); err != nil {
@@ -632,6 +604,12 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		if r := pol.CheckArgv(hc.Dir, args); r != nil {
 			s.refuse(hc.Dir, r, strings.Join(args, " "), args)
 			return errRefused
+		}
+		if _, words := unwrap(hc.Dir, args); len(words) > 0 && filepath.Base(words[0]) == "kill" {
+			if r := s.signalRefusal(words); r != nil {
+				s.refuse(hc.Dir, r, strings.Join(args, " "), args)
+				return errRefused
+			}
 		}
 		path, err := interp.LookPathDir(hc.Dir, hc.Env, args[0])
 		if err != nil {

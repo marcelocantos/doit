@@ -148,6 +148,12 @@ func run(argv []string) int {
 			args = args[1:]
 		}
 	}
+	var from safesh.Handover
+	if nested && len(args) > 0 {
+		if h, ok := safesh.ReadHandover(args[0]); ok {
+			from, args = h, args[1:]
+		}
+	}
 	refused := func(message string) int {
 		if !safesh.SendRefusal(reportWriter(report), message) {
 			fmt.Fprint(os.Stderr, message)
@@ -183,7 +189,13 @@ func run(argv []string) int {
 		files = safesh.Files{Folders: filepath.Join(filesRoot, "folders.yaml"), Policy: filepath.Join(filesRoot, "policy.yaml"),
 			Grants: filepath.Join(filesRoot, "grants")}
 	}
-	watch, policy, err := safesh.NewWatch(files, home, time.Now)
+	var watch *safesh.Watch
+	var policy *safesh.Policy
+	if nested {
+		watch, policy, err = safesh.NewNestedWatch(files, home, time.Now, from.Files)
+	} else {
+		watch, policy, err = safesh.NewWatch(files, home, time.Now)
+	}
 	if err != nil {
 		// No policy, no shell: a weaker one is never put in its place.
 		return refused(fmt.Sprintf("safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
@@ -207,6 +219,7 @@ func run(argv []string) int {
 		Inherited: insideGuard(),
 		Log:       &safesh.Log{Path: policy.LogPath},
 		Report:    reportWriter(report),
+		From:      from,
 	}
 
 	var src string
@@ -465,8 +478,9 @@ func grant(revoke bool, args []string, files safesh.Files, home string, policy *
 			fmt.Fprintln(os.Stderr, "safesh: no grant in force for", *path)
 			return 1
 		}
-		fmt.Println("New programs and new redirections are refused from now. A program already running keeps the kernel\n" +
-			"profile it started with until it exits (sandbox-exec cannot change it): stop it if it must not write.")
+		fmt.Println("New programs and new redirections are refused from now, and a command line that holds a file open there\n" +
+			"is stopped, with the programs it started. A program already running keeps the kernel profile it started\n" +
+			"with until it exits (sandbox-exec cannot change it): stop it if it must not write.")
 		return 0
 	}
 	if *reason == "" || *by == "" || *minutes <= 0 {

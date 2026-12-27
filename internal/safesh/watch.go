@@ -34,7 +34,18 @@ type Watch struct {
 	// expires is the first time a grant in policy runs out; zero with
 	// no grant.
 	expires time.Time
+	// had are the folder list and policy file that have been there. One
+	// that goes is a fault, not a reason to take the built-in default.
+	had map[string]bool
 }
+
+// A save that is not atomic leaves a file gone, empty or half written for
+// a moment. A reload that fails is tried again every reloadEvery for
+// reloadPatience before what runs is refused.
+const (
+	reloadEvery    = 50 * time.Millisecond
+	reloadPatience = time.Second
+)
 
 // fileStamp is what changes when a file is rewritten, replaced, removed
 // or given other permissions. The change time is the kernel's own: a
@@ -57,9 +68,44 @@ func stampOf(path string) fileStamp {
 
 // NewWatch loads the owner's files as Load does, and watches them.
 func NewWatch(files Files, home string, now func() time.Time) (*Watch, *Policy, error) {
-	w := &Watch{files: files, home: home, now: now}
+	w := &Watch{files: files, home: home, now: now, had: map[string]bool{}}
 	w.load()
 	return w, w.policy, w.err
+}
+
+// NewNestedWatch is NewWatch for a shell started while work is running:
+// had names the files that must still be there, and a fault is waited
+// out as a reload's is.
+func NewNestedWatch(files Files, home string, now func() time.Time, had []string) (*Watch, *Policy, error) {
+	w := &Watch{files: files, home: home, now: now, had: map[string]bool{}}
+	for _, path := range had {
+		if path == files.Folders || path == files.Policy {
+			w.had[path] = true
+		}
+	}
+	w.loadPatiently()
+	return w, w.policy, w.err
+}
+
+// Present lists the folder list and policy file that have been there.
+func (w *Watch) Present() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for _, path := range []string{w.files.Folders, w.files.Policy} {
+		if w.had[path] {
+			out = append(out, path)
+		}
+	}
+	return out
+}
+
+func (w *Watch) loadPatiently() {
+	w.load()
+	for end := time.Now().Add(reloadPatience); w.err != nil && time.Now().Before(end); {
+		time.Sleep(reloadEvery)
+		w.load()
+	}
 }
 
 // load reads the files. The stamps are taken first, so that a change
@@ -67,17 +113,25 @@ func NewWatch(files Files, home string, now func() time.Time) (*Watch, *Policy, 
 // caller holds the lock, or is the only one with w.
 func (w *Watch) load() {
 	w.paths = append(w.paths[:0], w.files.Folders, w.files.Policy, w.files.Grants)
-	entries, _ := os.ReadDir(w.files.Grants)
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".yaml") {
-			w.paths = append(w.paths, filepath.Join(w.files.Grants, e.Name()))
-		}
-	}
 	w.stamps = w.stamps[:0]
 	for _, path := range w.paths {
 		w.stamps = append(w.stamps, stampOf(path))
 	}
-	w.policy, w.err = Load(w.files, w.home, w.now())
+	for i, path := range w.paths[:2] {
+		if w.stamps[i].there {
+			w.had[path] = true
+		}
+	}
+	// The folder's stamp is taken before it is listed, so that a grant
+	// written in between is seen at the next judgement.
+	entries, _ := os.ReadDir(w.files.Grants)
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".yaml") {
+			path := filepath.Join(w.files.Grants, e.Name())
+			w.paths, w.stamps = append(w.paths, path), append(w.stamps, stampOf(path))
+		}
+	}
+	w.policy, w.err = load(w.files, w.home, w.now(), w.had)
 	w.expires = time.Time{}
 	if w.err != nil {
 		return
@@ -109,7 +163,12 @@ func (w *Watch) Current() (*Policy, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stale() {
-		w.load()
+		// Once refused, each later judgement looks once.
+		if w.err == nil {
+			w.loadPatiently()
+		} else {
+			w.load()
+		}
 	}
 	if w.err != nil {
 		return nil, w.err

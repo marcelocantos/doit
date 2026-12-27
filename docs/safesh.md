@@ -222,7 +222,12 @@ inside may be removed; the path itself never). That includes a safesh
 already running a line: before each judgement it reads the owner's files
 again if a grant it holds has reached its time, or `folders.yaml`,
 `policy.yaml`, the grants folder or a grant file has changed. If they
-then cannot be loaded, everything further is refused. Each `run` line in
+then cannot be loaded, everything further is refused. A save that is not
+atomic is waited out: a reload that fails is tried again for up to a
+second before anything is refused (a half-written file that happens to
+load is taken as written). A `folders.yaml` or `policy.yaml` that was
+there and is gone is such a failure; only a shell that starts on a
+machine without the file takes the built-in default. Each `run` line in
 the log lists the granted paths in force when the line started, and
 `safesh --explain` shows them. A grant runs out by the clock. Its file
 is deleted the next time `safesh --check`, `--grants`, `--grant` or
@@ -230,19 +235,48 @@ is deleted the next time `safesh --check`, `--grants`, `--grant` or
 session start), with one `grant` line in the log; a command never
 deletes one.
 
-**What the end of a grant does not reach.** A program already running
-keeps the kernel profile it was started with until it exits. That is
-inherent to `sandbox-exec`: a profile cannot be changed from outside. So
-after a grant runs out or is revoked, a program started under it (a
-server, a `python3` loop, `dd`) can still write there, while every new
-program and every new judgement of safesh's own is refused: a
-redirection, a builtin writing through a redirection still open (`done >
-file`), a program started by a loop from an earlier line. To cut off a
-running program, stop it; the log's `left-running` lines name the
-processes to look under.
+**What is judged again, and what is not.** Judged by the policy in force
+at that moment:
 
-How an agent asks: a refused write tells it to say which path, for how
-long and why. The worker reports that to the Overseer, who decides.
+- each redirection, as it opens;
+- each program, before it starts, and its kernel profile is built then;
+- every file the shell holds open for writing, before each command
+  (builtins and functions too), and every 100 ms by the clock whenever a
+  grant has run out or an owner's file has changed. The clock is what
+  reaches what the shell writes with no command to judge: `(( ))`,
+  `declare -p`, a `set -x` trace, `${v:?text}`, an arithmetic error,
+  `time`, a `select` menu. A file is held by the redirection that opened
+  it, for as long as that lasts, and by every shell the command started
+  that was given it as standard output or error (`bash -c`, `sh -c`,
+  `bash script`, safesh by its path, `safesh-prefix`, at any depth), for
+  as long as that shell runs.
+
+When a held file may no longer be written, the line is stopped there,
+with a refusal: safesh points its own descriptor at nothing and
+interrupts the programs it started (they are killed two seconds later if
+still there). So `server >granted/log 2>&1 &` is stopped when the grant
+of that folder ends.
+
+Not judged again:
+
+- a program already running keeps the kernel profile it was started with
+  until it exits. That is inherent to `sandbox-exec`: a profile cannot be
+  changed from outside. Where no held file points there (a server,
+  a `python3` loop or `dd` that opened the path itself), it writes on;
+- what a program started is its own: stopping the line interrupts the
+  program safesh started, not that program's children, and one that was
+  handed a redirected file and outlives its parent (`env sh -c 'daemon &'
+  >f`) keeps it;
+- a loop that only starts programs, with nothing held, is not stopped:
+  each program gets the new profile, and the guard refuses the write;
+- the standard streams the harness gave the outermost shell, which safesh
+  did not open;
+- what is written in the tenth of a second before the clock looks, in the
+  second a failing reload is waited out, or between one command's
+  judgement and its write.
+
+To cut off a running program, stop it; the log's `left-running` lines
+name the processes to look under.
 
 How an agent asks: a refused write tells it to say which path, for how
 long and why. The worker reports that to the Overseer, who decides.
@@ -447,8 +481,11 @@ session's next command line says it, once, on standard error before
 anything else, naming the earlier command and its folder; a line still
 running when the refusal arrives (from a job inside a nested `bash -c`
 that had already returned) says it as it ends. The session is
-`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `CURSOR_TRACE_ID`;
-with none, the next such command line of any session says it. Only an
+`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `CURSOR_TRACE_ID` as the
+outermost shell was given it, and it is handed down: what a command sets
+for a shell it starts does not move the notice. With none, the next such
+command line of any session says it. A notice nobody has come for in
+seven days is removed. Only an
 agent's command line takes these: not a hook or MCP server started
 through the prefix, nor a shell a command started. A job that ends
 within 100 ms of the line is still part of the status.
@@ -536,6 +573,19 @@ line take the number as in bash. A job of shell code (a loop, a `{ }` or
 line. So is `$!` inside `eval`, `source` or a trap string, where safesh
 did not rewrite it. `kill` with process IDs is `/bin/kill`; with job
 names or `%1` it is the builtin; with both, each gets its own.
+
+A signal goes to processes named one by one, or to a group this command
+line started. `kill -1` in any spelling (every process of the account),
+`kill 0` (the group safesh is in, which the harness may share) and a
+negative number that is not the `$!` of a job of this line are refused,
+for the builtin, `/bin/kill`, and `kill` behind `env`, `nohup`,
+`timeout` and the like. A job that makes a group of its own can be
+signalled with `kill -- -$!` in the line that started it. This judges the
+words of `kill` only: `pkill`, `killall`, `xargs kill`, another shell
+(`zsh -c`) and a program that sends signals itself are not judged, and
+the kernel profile does not restrict signals. A `kill` function defined
+in sourced or `eval`'d code is not seen, so a kill that names process IDs
+goes to `/bin/kill` and not to it.
 
 ## Log
 
@@ -846,8 +896,11 @@ it up again or move it to a later release.
    - a failed program whose output went into a pipe (`2>&1 | tail`) or
      to `/dev/null` gets no note about the write guard: "Operation not
      permitted" is then the only sign of it;
-   - a grant that runs out or is revoked does not reach a program already
-     running; stop it.
+   - a grant that runs out or is revoked stops a line that holds a file
+     open there, but does not reach a program already running that opened
+     the path itself; stop it;
+   - signal processes by ID or `%1`: `kill 0`, `kill -1` and a process
+     group you did not start are refused.
 
 8. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused`, `unguarded`,
    `inherited` and `grant` lines, and exit statuses that differ from
@@ -1100,7 +1153,13 @@ project, nothing in the projects folder is lost at all.
   line are refused once their grant runs out or is revoked, or the policy
   stops loading; a late refusal is said by the session's next line; work
   left running is logged; `$!`, `kill` and `wait` with process IDs. All
-  failed on `13f0ec8`. Skips inside a sandbox.
+  failed on `13f0ec8`. From the confirming review, failing on `d9d5ff6`:
+  what the interpreter writes by itself and what a shell a command
+  started writes to a file it was given are stopped too; a command cannot
+  aim a late notice at another session; a vanished folder list refuses
+  and a save that is not atomic does not; `kill` of a foreign group is
+  refused. `internal/safesh/clock_test.go` judges `kill -1` and the rest
+  with a starter that starts nothing. Skips inside a sandbox.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 

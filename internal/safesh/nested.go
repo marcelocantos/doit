@@ -36,6 +36,43 @@ import (
 // starts while the nested shell runs. A program that writes to it can
 // only add a refusal, never take one away.
 
+// The shell that starts one also hands it what it cannot work out for
+// itself, as the second argument (--from=). Only safesh puts it there,
+// ahead of every word of the command line's own, and a shell takes one.
+type Handover struct {
+	// Session is the key of the session the outermost shell was started
+	// in. The command line chooses a nested shell's environment.
+	Session string `json:"session,omitempty"`
+	// Stdout and Stderr are the judged paths where those streams are
+	// files the shells above hold open, to be judged here as they are
+	// there. A stream they were themselves given by the harness is not.
+	Stdout string `json:"stdout,omitempty"`
+	Stderr string `json:"stderr,omitempty"`
+	// Files are the owner's files that have been there: without one, a
+	// shell started while work runs refuses rather than take the default.
+	Files []string `json:"files,omitempty"`
+}
+
+const handoverFlag = "--from="
+
+func (h Handover) argument() string {
+	data, err := json.Marshal(h)
+	if err != nil {
+		panic("safesh: a handover does not encode: " + err.Error())
+	}
+	return handoverFlag + string(data)
+}
+
+// ReadHandover reads the second argument of a nested shell.
+func ReadHandover(arg string) (Handover, bool) {
+	var h Handover
+	text, ok := strings.CutPrefix(arg, handoverFlag)
+	if !ok || json.Unmarshal([]byte(text), &h) != nil {
+		return Handover{}, false
+	}
+	return h, true
+}
+
 // refusalReport is one line on the channel.
 type refusalReport struct {
 	// Refused is the message for the agent, as Refusal.Message wrote it.
@@ -90,6 +127,12 @@ func SendRefusal(report io.Writer, message string) bool {
 // startNested starts a nested shell with a channel for its refusals,
 // and takes each refusal it reports as this shell's own.
 func (s *shell) startNested(ctx context.Context, next interp.ExecHandlerFunc, self string, args []string) error {
+	hc := interp.HandlerCtx(ctx)
+	from := Handover{Session: s.session(), Stdout: s.heldPath(hc.Stdout), Stderr: s.heldPath(hc.Stderr)}
+	if s.o.Watch != nil {
+		from.Files = s.o.Watch.Present()
+	}
+	args = append([]string{from.argument()}, args...)
 	r, w, err := os.Pipe()
 	if err != nil {
 		return next(ctx, append([]string{self, NestedFlag}, args...))
@@ -148,6 +191,18 @@ func (s *shell) startNested(ctx context.Context, next interp.ExecHandlerFunc, se
 func (s *shell) deliver(message string) {
 	s.mu.Lock()
 	s.refusals.Add(1)
+	// A shell and the one it started can refuse the same file.
+	if s.said[message] {
+		s.mu.Unlock()
+		if s.stop != nil {
+			s.stop()
+		}
+		return
+	}
+	if s.said == nil {
+		s.said = map[string]bool{}
+	}
+	s.said[message] = true
 	if s.ended.Load() {
 		s.leaveNotice(message)
 	}
