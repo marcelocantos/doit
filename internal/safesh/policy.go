@@ -710,14 +710,46 @@ func Scrubbed(name string) bool {
 }
 
 // mainCheckout returns the main checkout of the project at root: root
-// itself, or for a worktree the repository its git folder belongs to.
+// itself, or for a worktree the repository it belongs to.
+//
+// A worktree's .git is a file, the project's own text, which any
+// command may write. So what it says is believed only when the main
+// repository says the same: git records each worktree in
+// <main>/.git/worktrees/<name>, and the file gitdir there names the
+// worktree's .git. A folder that merely claims to be a worktree of some
+// repository is a project of its own.
 func mainCheckout(root string) string {
-	for _, dir := range gitDirs(root) {
-		if filepath.Base(dir) == ".git" {
-			return filepath.Dir(dir)
-		}
+	data, err := os.ReadFile(filepath.Join(root, ".git"))
+	if err != nil {
+		return root
 	}
-	return root
+	dir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
+	if !ok {
+		return root
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(root, dir)
+	}
+	dir = realPath(dir)
+	common := filepath.Dir(filepath.Dir(dir))
+	if filepath.Base(common) != ".git" || filepath.Base(filepath.Dir(dir)) != "worktrees" {
+		return root
+	}
+	if info, err := os.Lstat(common); err != nil || !info.IsDir() {
+		return root
+	}
+	back, err := os.ReadFile(filepath.Join(dir, "gitdir"))
+	if err != nil {
+		return root
+	}
+	named := strings.TrimSpace(string(back))
+	if !filepath.IsAbs(named) {
+		named = filepath.Join(dir, named)
+	}
+	if realPath(named) != filepath.Join(root, ".git") {
+		return root
+	}
+	return filepath.Dir(common)
 }
 
 // unguardedCommand returns the rule that lets args, started in dir, run

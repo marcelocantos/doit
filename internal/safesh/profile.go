@@ -52,6 +52,10 @@ func pattern(path string) string {
 	return b.String()
 }
 
+// objectName matches the rest of a loose object's name after its
+// two-character folder: 38 hexadecimal digits or more (SHA-1, SHA-256).
+var objectName = strings.Repeat("[0-9a-f]", 38) + "[0-9a-f]*"
+
 // Profile returns the seatbelt profile for one external program.
 //
 // Reads, the network and process control are left alone. Writes are
@@ -61,8 +65,8 @@ func pattern(path string) string {
 // denied again, whatever the scope, for the kept paths, for every
 // listed folder and each folder on the way to one (which could
 // otherwise be renamed away whole, taking a projects folder inside a
-// state folder with it), and for the objects of each repository in
-// scope. Later rules win.
+// state folder with it), and for the objects of every repository under
+// a projects folder. Later rules win.
 func (p *Policy) Profile(scope []string) string {
 	var b strings.Builder
 	sub := func(paths []string) {
@@ -100,13 +104,15 @@ func (p *Policy) Profile(scope []string) string {
 	// repack removes one, and those are left to the owner's own shell.
 	// Refs cannot be kept the same way: git replaces a ref by renaming a
 	// lock file over it, which is a removal to the kernel.
-	for _, dir := range scope {
-		git := dir
-		if filepath.Base(dir) != ".git" {
-			git = filepath.Join(dir, ".git")
-		}
-		objects := pattern(git) + "/objects/"
-		b.WriteString(" (regex #\"^" + objects + "[0-9a-f][0-9a-f]/[0-9a-f]+$\")")
+	//
+	// Kept under every projects folder, at any depth, not only in the
+	// repositories in scope: a repository inside the project in scope (a
+	// nested clone, a submodule's own history) and every repository of a
+	// projects folder that is itself a project are within the scope's
+	// reach, and their commits are no more replaceable.
+	for _, dir := range p.Projects {
+		objects := pattern(dir) + "/(.*/)?objects/"
+		b.WriteString(" (regex #\"^" + objects + "[0-9a-f][0-9a-f]/" + objectName + "$\")")
 		b.WriteString(" (regex #\"^" + objects + "pack/pack-[^/]+$\")")
 	}
 	b.WriteString(")\n")

@@ -329,15 +329,21 @@ func TestProjectCommandsRunUnguardedOnlyInTheirProject(t *testing.T) {
 			t.Errorf("%s in %s: unguarded event logged = %v, want %v", c.src, c.dir, logged, c.direct)
 		}
 	}
-	// A folder that only claims to be a worktree of the project, by a
-	// .git file of its own, is a worktree as far as this rule can tell:
-	// the rule trusts what is inside a projects folder. Pinned so the
-	// trust is not widened or narrowed by accident.
+	// Round 2: a folder that only claims to be a worktree of the
+	// project, by a .git file of its own, is not one. The .git file is
+	// text any command may write; the main repository's own record of
+	// its worktrees must name the folder back. On 0c4dca6 this ran
+	// unguarded.
 	fake := filepath.Join(w.work, "org", "lookalike")
 	os.MkdirAll(fake, 0o755)
 	os.WriteFile(filepath.Join(fake, ".git"), []byte("gitdir: "+filepath.Join(w.projA, ".git", "worktrees", "projA-fix")+"\n"), 0o644)
-	if res := interpret(t, w, fake, `make gate`, false, nil); res.calls[0][0] == SandboxExec {
-		t.Errorf("a folder whose .git names the project's git folder is treated as its worktree; this changed")
+	if res := interpret(t, w, fake, `make gate`, false, nil); res.calls[0][0] != SandboxExec {
+		t.Errorf("a folder whose .git file claims to be the project's worktree ran its command unguarded: %q", res.calls[0])
+	}
+	// Nor does a .git file that names the main git folder itself.
+	os.WriteFile(filepath.Join(fake, ".git"), []byte("gitdir: "+filepath.Join(w.projA, ".git")+"\n"), 0o644)
+	if res := interpret(t, w, fake, `make gate`, false, nil); res.calls[0][0] != SandboxExec {
+		t.Errorf("a folder whose .git file names the project's git folder ran its command unguarded: %q", res.calls[0])
 	}
 }
 

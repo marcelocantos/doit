@@ -17,6 +17,7 @@
 //	                                    open P for a while (owner or Overseer)
 //	safesh --grants                     list the grants in force
 //	safesh --revoke --path P            take a grant back
+//	safesh --may-write PATH...          would the policy let a command write here?
 package main
 
 import (
@@ -61,9 +62,20 @@ func main() { os.Exit(run(os.Args)) }
 func run(argv []string) int {
 	args := argv[1:]
 	// Set by safesh itself when a command starts a shell; see NestedFlag.
-	nested := len(args) > 0 && args[0] == safesh.NestedFlag
-	if nested {
-		args = args[1:]
+	// A nested shell says its refusals to the shell that started it,
+	// on the channel that shell gave it, so that no command line can
+	// hide one by throwing away an exit status or standard error.
+	nested, report := false, (*os.File)(nil)
+	if len(args) > 0 {
+		if nested, report = safesh.NestedChannel(args[0]); nested {
+			args = args[1:]
+		}
+	}
+	refused := func(message string) int {
+		if !safesh.SendRefusal(reportWriter(report), message) {
+			fmt.Fprint(os.Stderr, message)
+		}
+		return safesh.RefusedStatus
 	}
 	if len(args) == 1 && args[0] == "--default-policy" {
 		os.Stdout.Write(safesh.DefaultPolicyYAML)
@@ -86,9 +98,8 @@ func run(argv []string) int {
 	policy, err := safesh.Load(files, home, time.Now())
 	if err != nil {
 		// No policy, no shell: a weaker one is never put in its place.
-		fmt.Fprintf(os.Stderr, "safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
-			"  %v\n  Every command will fail this way until the owner fixes them. Do not retry; tell the owner.\n", err)
-		return safesh.RefusedStatus
+		return refused(fmt.Sprintf("safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
+			"  %v\n  Every command will fail this way until the owner fixes them. Do not retry; tell the owner.\n", err))
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -107,6 +118,7 @@ func run(argv []string) int {
 		Self:      self,
 		Inherited: safesh.InsideGuard(),
 		Log:       &safesh.Log{Path: policy.LogPath},
+		Report:    reportWriter(report),
 	}
 
 	var src string
@@ -127,20 +139,40 @@ func run(argv []string) int {
 			fmt.Print(o.Policy.Explain(dir))
 			return 0
 		case a == "--check":
+			prune(nested || o.Inherited, files, o.Log)
 			return check(policy, self, o.Inherited, o.Log)
 		case a == "--grants":
+			prune(nested || o.Inherited, files, o.Log)
 			return listGrants(policy)
+		case a == "--may-write":
+			// A question, for a program that acts for a guarded command
+			// from outside the guard (cv's job supervisor): would the
+			// policy let a command write here? Each path is judged where
+			// it leads, as a redirection onto it would be.
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "usage: safesh --may-write PATH...")
+				return 2
+			}
+			for _, path := range args[1:] {
+				if !filepath.IsAbs(path) {
+					path = filepath.Join(dir, path)
+				}
+				if r := policy.CheckWrite(safesh.RealPath(path)); r != nil {
+					return refused(r.Message("write " + path))
+				}
+			}
+			return 0
 		case a == "--grant" || a == "--revoke":
 			// An opening is given by the owner or the Overseer at their
 			// own shell. A command safesh is running cannot: a shell it
 			// starts is nested, and anything else it starts is inside
 			// the kernel guard, which denies the grants folder anyway.
 			if nested || o.Inherited {
-				fmt.Fprintln(os.Stderr, "safesh: REFUSED: a grant is given by the owner or the Overseer, not by a command running under safesh.\n"+
-					"  Say which path you need, for how long and why, and wait for it. Do not look for another way.")
 				o.Log.Append(safesh.Event{Kind: "refused", Dir: dir, Argv: argv, Op: "grant", Why: "asked for from under safesh"})
-				return safesh.RefusedStatus
+				return refused("safesh: REFUSED: a grant is given by the owner or the Overseer, not by a command running under safesh.\n" +
+					"  Say which path you need, for how long and why, and wait for it. Do not look for another way.\n")
 			}
+			prune(false, files, o.Log)
 			return grant(a == "--revoke", args[1:], files, home, policy, o.Log)
 		case a == "--prefix":
 			// Claude Code hands its whole wrapped command as one word.
@@ -216,6 +248,26 @@ script:
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	return runShell(ctx, src, o)
+}
+
+// prune deletes grant files that have run out, when safesh is run by
+// the owner or the Overseer at their own shell, and logs each.
+func prune(underSafesh bool, files safesh.Files, log *safesh.Log) {
+	if underSafesh {
+		return
+	}
+	for _, file := range safesh.PruneGrants(files, time.Now()) {
+		log.Append(safesh.Event{Kind: "grant", Op: "expired", Path: file, Why: "the grant ran out; its file was deleted"})
+	}
+}
+
+// reportWriter is the channel as the interface the shell takes, nil
+// when there is none.
+func reportWriter(report *os.File) io.Writer {
+	if report == nil {
+		return nil
+	}
+	return report
 }
 
 // check reports the policy in force and what is doubtful about it. The

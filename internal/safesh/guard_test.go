@@ -313,3 +313,60 @@ func TestKernelKeepsGitObjectsAndTheWayToListedFolders(t *testing.T) {
 		}
 	}
 }
+
+// Round 2, finding 8: a repository's objects are kept under every
+// projects folder, not only in the repositories in scope. A repository
+// inside the project in scope (a nested clone), and every repository of
+// a projects folder that is itself a project, are within the scope's
+// reach; on 0c4dca6 their objects and packs could be removed.
+func TestKernelKeepsObjectsOfEveryRepositoryUnderAProjectsFolder(t *testing.T) {
+	skipIfNested(t)
+	w := newWorld(t)
+	const name = "1234567890abcdef1234567890abcdef123456"
+	nested := filepath.Join(w.projA, "third_party", "dep", ".git", "objects")
+	// A projects folder that is itself a repository, holding another.
+	notes := filepath.Join(w.home, "think")
+	held := filepath.Join(notes, "sub", "repo", ".git", "objects")
+	var keep []string
+	for _, objects := range []string{nested, held} {
+		for _, dir := range []string{filepath.Join(objects, "ab"), filepath.Join(objects, "pack")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keep = append(keep, filepath.Join(objects, "ab", name), filepath.Join(objects, "pack", "pack-1f.idx"))
+	}
+	if err := os.MkdirAll(filepath.Join(notes, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loose := filepath.Join(w.projA, "third_party", "dep", "source.c")
+	for _, f := range append(keep, loose) {
+		if err := os.WriteFile(f, []byte("git"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.policy.Projects = append(w.policy.Projects, notes)
+	for _, c := range []struct{ dir, src string }{
+		{w.projA, `echo third_party | /usr/bin/xargs /bin/rm -rf`},
+		{notes, `echo sub | /usr/bin/xargs /bin/rm -rf`},
+	} {
+		var out bytes.Buffer
+		status := Run(context.Background(), c.src, Options{
+			Policy: w.policy, Dir: c.dir, Env: []string{"PATH=/usr/bin:/bin"},
+			Stdout: &out, Stderr: &out, Quiet: true,
+			Exec: guardedOnly(t, "/bin/rm", "/usr/bin/xargs"),
+		})
+		if status == 0 {
+			t.Errorf("%s in %s: removed a repository whole", c.src, strings.TrimPrefix(c.dir, w.home))
+		}
+	}
+	for _, f := range keep {
+		if !exists(f) {
+			t.Errorf("lost %s", strings.TrimPrefix(f, w.home))
+		}
+	}
+	// The removal really ran: what is not history is gone.
+	if exists(loose) {
+		t.Errorf("%s survived, so the removal never ran and the test proves nothing", strings.TrimPrefix(loose, w.home))
+	}
+}

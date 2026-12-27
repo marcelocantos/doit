@@ -103,6 +103,9 @@ var agentShell = []struct{ name, script string }{
 var knownGaps = []struct{ name, script, bash string }{
 	{"PIPESTATUS is empty", `true | false | true; echo "${PIPESTATUS[*]}"`, "0 1 0\n"},
 	{"file descriptors above 2", `exec 3>&1; echo via-three >&3`, "via-three\n"},
+	// The interpreter prints "unhandled redirect op: <>" and applies no
+	// redirect, so the file is never opened.
+	{"read-write redirect <>", `echo 0123456789 > f; echo new 1<>f; read x < f; echo "$x"`, "new\n"},
 }
 
 // harmless are the only programs the differential test starts.
@@ -121,8 +124,8 @@ func TestAgentShellMatchesBash(t *testing.T) {
 	same := 0
 	for _, c := range agentShell {
 		bashDir, ourDir := realPath(t.TempDir()), realPath(t.TempDir())
-		// The interpreter makes the pipes for <(...) in TMPDIR, which
-		// must be a folder the guard lets programs open for writing.
+		// safesh makes the pipes for <(...) in the policy's temporary
+		// folder, never in TMPDIR; both are set to the same folder here.
 		t.Setenv("TMPDIR", ourDir)
 		ref := exec.Command("/bin/bash", "--noprofile", "--norc", "-c", c.script)
 		ref.Dir, ref.Env = bashDir, []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "TMPDIR=" + bashDir}

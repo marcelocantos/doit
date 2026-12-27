@@ -56,6 +56,7 @@ func newWorld(t *testing.T) *world {
 		filepath.Join(w.work, "notes", "todo.txt"):                            "loose notes",
 		filepath.Join(w.tree, ".git"):                                         "gitdir: " + filepath.Join(w.projA, ".git", "worktrees", "projA-fix") + "\n",
 		filepath.Join(w.projA, ".git", "worktrees", "projA-fix", "commondir"): "../..\n",
+		filepath.Join(w.projA, ".git", "worktrees", "projA-fix", "gitdir"):    filepath.Join(w.tree, ".git") + "\n",
 		filepath.Join(w.cache, "blob"):                                        "cached",
 		filepath.Join(w.keep, "handover.md"):                                  "kept",
 		w.selfbox:                                                             "#!/bin/sh\n",

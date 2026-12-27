@@ -60,6 +60,9 @@ type Options struct {
 	SkipLookup bool
 	// Quiet drops the one-line reminder after a guarded program fails.
 	Quiet bool
+	// Report is set in a shell a command started: its refusals go to
+	// the shell that started it, which says them. See nested.go.
+	Report io.Writer
 }
 
 type shell struct {
@@ -68,10 +71,15 @@ type shell struct {
 	started  atomic.Int64
 	failed   atomic.Bool // a guarded program exited non-zero
 	refusals atomic.Int64
+	// broken says safesh itself could not do what the command line
+	// needs (a pipe for a process substitution), and stopped it.
+	broken atomic.Bool
 	// stop ends the run at the first refusal: nothing more is started
 	// or opened, wherever in the command line the refusal happened.
 	stop      context.CancelFunc
 	inherited sync.Once
+	// scratch holds the named pipes of process substitutions.
+	scratch scratch
 
 	mu    sync.Mutex
 	hints []string // paths a failed program named that its guard denies
@@ -86,8 +94,9 @@ const PrefixName = "safesh-prefix"
 var mustFake bool
 
 // NestedFlag is the first argument safesh gives itself when a command
-// starts a shell. A nested safesh never passes a command through: only
-// the harness's own start, which no command line can produce, does.
+// starts a shell, alone or as --nested=FD (see nested.go). A nested
+// safesh never passes a command through: only the harness's own start,
+// which no command line can produce, does.
 const NestedFlag = "--nested"
 
 var zshSplit = regexp.MustCompile(`\$\{=([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -218,6 +227,7 @@ func (s *shell) run(ctx context.Context, src string) int {
 		interp.StdIO(o.Stdin, o.Stdout, o.Stderr),
 		interp.Params(append(append(append([]string{}, o.Set...), "--"), o.Params...)...),
 		interp.OpenHandler(s.open),
+		interp.ProcSubstHandler(s.procSubst),
 		interp.ExecHandlers(s.exec),
 	}
 	opts = append(opts, interp.CallHandler(s.call))
@@ -231,6 +241,7 @@ func (s *shell) run(ctx context.Context, src string) int {
 	// leaves it; cancelling here would kill it.
 	ctx, s.stop = context.WithCancel(ctx)
 	err = r.Run(ctx, file)
+	s.scratch.finish()
 	var exit interp.ExitStatus
 	switch {
 	// A refusal anywhere is the status of the whole command line: in a
@@ -238,6 +249,8 @@ func (s *shell) run(ctx context.Context, src string) int {
 	// otherwise carry on, or report the status of something else.
 	case s.refusals.Load() > 0 || errors.Is(err, errRefused):
 		return RefusedStatus
+	case s.broken.Load():
+		return 1
 	case err == nil:
 		return 0
 	case errors.As(err, &exit):
@@ -273,15 +286,9 @@ func (s *shell) call(_ context.Context, args []string) ([]string, error) {
 // happened. The message goes to safesh's own standard error, not the
 // command's, which the command line may have sent to /dev/null.
 func (s *shell) refuse(dir string, r *Refusal, what string, argv []string) {
-	s.refusals.Add(1)
-	s.mu.Lock()
-	fmt.Fprint(s.o.Stderr, r.Message(what)+"  safesh stopped this command line here: the rest of it did not run.\n")
-	s.mu.Unlock()
 	s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Argv: argv,
 		Op: r.Op, Path: r.Path, Why: r.Why, Harness: harness(s.o.Env)})
-	if s.stop != nil {
-		s.stop()
-	}
+	s.deliver(r.Message(what))
 }
 
 const writeFlags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREATE | os.O_TRUNC
@@ -379,11 +386,16 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 			// in the guard itself; it guards what it starts. That holds
 			// for safesh called by its own name too, and by the name it
 			// takes a prefix command under.
-			nested := []string{s.o.Self, NestedFlag}
+			var nested []string
 			if !shells[filepath.Base(path)] && filepath.Base(path) == PrefixName {
 				nested = append(nested, "--prefix")
 			}
-			return next(ctx, append(nested, args[1:]...))
+			nested = append(nested, args[1:]...)
+			if s.o.Exec != nil {
+				// A stand-in starts nothing, so there is nothing to hear.
+				return next(ctx, append([]string{s.o.Self, NestedFlag}, nested...))
+			}
+			return s.startNested(ctx, next, s.o.Self, nested)
 		case s.o.Inherited:
 			// No guard of safesh's own can be applied inside another
 			// sandbox. Say so in the log, once a run.

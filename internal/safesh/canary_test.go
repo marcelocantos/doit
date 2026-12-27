@@ -262,7 +262,7 @@ func TestProfileKeepsListedFoldersAndGitObjects(t *testing.T) {
 			t.Errorf("profile does not keep %s:\n%s", want, profile)
 		}
 	}
-	if !strings.Contains(profile, "/objects/") || !strings.Contains(profile, "regex") {
+	if !strings.Contains(profile, "objects/") || !strings.Contains(profile, "regex") {
 		t.Errorf("profile does not keep the repository's objects:\n%s", profile)
 	}
 	git := filepath.Join(w.projA, ".git")

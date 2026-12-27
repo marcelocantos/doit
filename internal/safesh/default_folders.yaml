@@ -61,4 +61,23 @@ write_no_remove:
 # the home folder and the folders above it, each folder listed above, a
 # folder holding several repositories and a repository's main checkout
 # are never removable without being listed.
-never_remove: []
+#
+# These are the state folders whose contents cannot be made again:
+# T3's threads and settings, the agents' transcripts and memory, the
+# Jevons service's data and the other tools' under ~/.local/share,
+# Xcode's archives, mnemo's index.
+#
+# What this costs: the guard cannot tell a stray removal of the whole
+# folder from a tool tidying up inside it. To the kernel both are the
+# same removals of the same files, one at a time. So nothing in these
+# folders can be removed, renamed or replaced by a guarded program at
+# all (a save that renames a temporary file into place included), and
+# a tool that needs to must run outside the guard. Take a line out to
+# give that folder back to the tools that run under the guard.
+never_remove:
+  - ~/.t3/userdata
+  - ~/.claude/projects
+  - ~/.claude_canticode/projects
+  - ~/.local/share
+  - ~/Library/Developer/Xcode/Archives
+  - ~/.mnemo

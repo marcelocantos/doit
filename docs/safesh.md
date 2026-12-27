@@ -1,9 +1,11 @@
 # safesh: a safe shell for agents (prototype)
 
-Status: on branch `feat/safe-shell`, after round 1 of its security
-review (27 December 2026), which found it not ready for the one-worker
-trial. The findings and what was done about each are in "Review round 1"
-at the end; a re-review of those changes comes before the trial. Not
+Status: on branch `feat/safe-shell`, after round 2 of its security
+review (27 December 2026). Round 1 found it not ready for the one-worker
+trial; round 2 found seven of the ten round 1 fixes holding and still
+not ready. The findings and what was done about each are in "Review
+round 1" and "Review round 2" at the end. Round 3 is the last and reads
+only the round 2 changes; it comes before the trial. Not
 installed, not on any PATH, not registered in any harness. Measurements
 are from 27 December 2026 on the owner's Mac (macOS 26, Claude Code
 2.1.358).
@@ -39,8 +41,10 @@ class has one rule that closes it.
    resolved path with no link followed anywhere in it (`O_NOFOLLOW_ANY`)
    and nothing truncated, asks the kernel which file the descriptor
    holds (`F_GETPATH`), judges that answer, and only then truncates. A
-   path swapped between the two moments fails to open. For everything a
-   program does, the kernel guard is the judge, at the moment of use.
+   path swapped between the two moments fails to open. The same holds
+   for the one other file the interpreter makes: the named pipe behind
+   `<(…)` and `>(…)` (see "What runs where"). For everything a program
+   does, the kernel guard is the judge, at the moment of use.
 2. **Words only ever add a refusal.** Reading a command line is a model
    of what programs will do with it, and a model can be wrong. So a
    reading may refuse (the removal check sees `rm` through `sudo`, `env`
@@ -51,6 +55,12 @@ class has one rule that closes it.
    file compared is the file started, and a file in a folder guarded
    programs can write is never let out, because one of them could have
    put it there.
+
+   One reading does widen reach, by design: a project that a command's
+   argument names is brought into the removal scope of that command's
+   programs (`RemoveScope` in `policy.go`), so that `rm -r ../other/build`
+   works. It is a limit, stated below, not an exception to hide: a
+   command that names another project can remove inside it.
 
 ## Policy
 
@@ -77,7 +87,7 @@ nothing in them is a pattern. All paths are compared as real paths.
 | `state` | `~/.t3`, `~/.claude`, `~/.claude_canticode`, `~/.codex`, `~/.local`, caches, `/opt/homebrew` | yes | yes |
 | `projects` | `~/work`, `~/worktrees`, `~/think`, `/Volumes/Storage/worktrees`, `~/.t3/worktrees`, `~/.codex/worktrees` | yes | only inside the project the command runs in or names |
 | `write_no_remove` | `~/.t3-rescue`, `~/Library/LaunchAgents` | yes | never |
-| `never_remove` | empty | (as the folder it is in) | never, with everything inside and every folder above |
+| `never_remove` | `~/.t3/userdata`, `~/.claude/projects`, `~/.claude_canticode/projects`, `~/.local/share`, `~/Library/Developer/Xcode/Archives`, `~/.mnemo` | (as the folder it is in) | never, with everything inside and every folder above |
 | everything else | `~/.config`, `~/.ssh`, dotfiles in the home folder, `~/Library/CloudStorage` (Google Drive), the rest of home, `/Applications`, other volumes | no, without a grant | no |
 
 "Caches" in the state row are `~/.cache`, `~/Library/Caches`, `~/go`,
@@ -85,9 +95,30 @@ nothing in them is a pattern. All paths are compared as real paths.
 `~/Library/Developer`. A projects folder inside a state folder keeps the
 projects rule (`~/.t3/worktrees` inside `~/.t3`).
 
+The `never_remove` defaults are the state folders whose contents cannot
+be made again (T3's threads and settings, the agents' transcripts and
+memory, the Jevons service's data, Xcode's archives, mnemo's index). The
+Overseer asked for them to be safe from a removal of the whole folder
+while a tool's own tidying inside still works. The mechanism cannot do
+both: to the kernel, `rm -rf` of the folder and a tool deleting its own
+files inside it are the same removals of the same files, one at a time,
+and nothing in a removal says which it is. The safer side was chosen. A
+guarded program can create and write files in these folders, and cannot
+remove, rename or replace anything in them. That includes a save that
+renames a temporary file into place, and SQLite deleting its journal. A
+tool that must do that there runs outside the guard, or the owner takes
+the folder's line out of the folder list. `~/.mnemo` is in no writable
+folder, so the line only names it.
+
 "The project" is the nearest folder with a `.git` entry at or above the
 working folder, plus each project an argument names, plus a worktree's
 git folder in its main repository when that lies in a projects folder.
+Which repository a worktree belongs to is not taken from the worktree's
+`.git` file alone, since anyone who can write the folder can write that
+text: the main repository must name the worktree back
+(`<main>/.git/worktrees/<name>/gitdir` must lead to this `.git` file).
+A folder that only claims a main checkout is its own project, and a
+project command listed for that checkout stays guarded there.
 So a stray `rm -rf` of the home folder from a test in checkout A can
 take A's working files, the state folders and the temporary folders,
 and nothing else: not another repository, not Documents, not dotfiles
@@ -115,10 +146,16 @@ and is not judged by these words.
 The kernel guard adds three things no command line can get round. No
 listed folder, and no folder on the way to one, can be removed or
 renamed away (so `~/.t3` cannot be moved aside with `~/.t3/worktrees`
-in it). In each repository in scope, an object or a pack cannot be
-removed or renamed (git adds one under a temporary name and gives it
+in it). Under every projects folder, at any depth and whatever project
+the command runs in or names, a git object or a pack cannot be removed
+or renamed: a file `objects/xx/<38 or more hex digits>` or
+`objects/pack/pack-*` (git adds one under a temporary name and gives it
 its final name once, which still works; `git gc`, `prune` and `repack`
 cannot delete under the guard and are left to the owner's own shell).
+The rule is by the file's name, not by which repository it is in, so it
+also keeps the objects of a repository cloned inside a build folder
+(`.build/checkouts`, `_deps`): removing such a folder under the guard
+leaves its object files behind and fails.
 And a projects folder that is itself a repository, as `~/think` is, is
 a project, so git's own renames work there.
 
@@ -174,7 +211,10 @@ until its time, every safesh on the machine treats the path as a
 `write_no_remove` folder, or with `--remove` as a state folder (what is
 inside may be removed; the path itself never). Each `run` line in the
 log lists the granted paths in force, and `safesh --explain` shows
-them. A grant runs out by the clock; nothing has to clean it up.
+them. A grant runs out by the clock. Its file is deleted the next time
+`safesh --check`, `--grants`, `--grant` or `--revoke` runs outside the
+guard (the launcher runs `--check` at each session start), with one
+`grant` line in the log; a command never deletes one.
 
 How an agent asks: a refused write tells it to say which path, for how
 long and why. The worker reports that to the Overseer, who decides.
@@ -240,8 +280,10 @@ others; the file's header says which tools read it.
 |---|---|
 | Builtins, expansion, control flow | The interpreter, in process |
 | `> file`, `>> file` | The path the kernel would reach is judged; that path is opened with no link followed and nothing truncated; the file the kernel says was opened is judged again; then it is truncated. See the two rules |
+| `<(…)`, `>(…)` | safesh makes the named pipe itself, not the library: in a folder of its own (`safesh-<random>`, mode 0700, made and opened without following a link) inside the first of the policy's temporary folders that opens and is judged writable, never in `$TMPDIR`, which the command can set. The pipe is made relative to that folder's descriptor, opened by name relative to it with no link followed, nothing created and nothing truncated, and the kernel must say the thing opened is a pipe. A file or link put in its place fails the open, and the command line stops with status 1. The pipes and the folder are removed when the command line ends |
+| `<> file` | Not supported by the interpreter: it prints `unhandled redirect op: <>` and opens nothing. A known gap |
 | External program | Policy check on the expanded arguments, then `sandbox-exec -p <profile> program …` |
-| `sh -c`, `bash -c`, `bash script` | Re-enters safesh, so the policy follows into nested shells. Under the launcher too, where safesh is reached by the name `safesh-prefix` |
+| `sh -c`, `bash -c`, `bash script` | Re-enters safesh, so the policy follows into nested shells. Under the launcher too, where safesh is reached by the name `safesh-prefix`. A refusal in the nested shell comes back to the shell that started it on a pipe of their own and is that shell's refusal: see "What an agent sees" |
 | Script with a `#!` line | Runs under its own interpreter, inside the kernel guard |
 | Listed self-sandboxing program (`unguarded_programs`; the built-in list is empty) | Started outside the kernel guard, because seatbelt does not nest. Only as the first word of a command (`env swift build` and `nice swift build` are guarded), only by the program file's real path (`./swift build` is guarded, and a listed program reached through a link is started by the file it leads to), never from a folder commands may write, and without the variables that load code or choose a toolchain (`DEVELOPER_DIR`, `DYLD_*`, `BASH_ENV`, `MAKEFLAGS` and the like). Interpreter checks still apply. Logged as `unguarded` with the reason and the file |
 | Listed project command (`unguarded_commands`) | The same, for one command in one project: the expanded words must equal `argv` (or begin with it, with `more_args: true`) and the working folder must be in the project's main checkout or one of its worktrees. For make targets that start their own sandbox (Jevons `scripts/sandbox.py`). The program found for the first word must lie outside every folder commands may write, so `PATH=/tmp:$PATH make gate` is guarded. Logged as `unguarded` |
@@ -352,6 +394,18 @@ the whole command line (nothing more is started or opened, and programs
 still running are stopped), because what follows was written expecting
 the refused step to have happened.
 
+The same holds when the refused step is in a shell the command started
+(`bash -c 'rm -f <protected>' 2>/dev/null; echo AFTER`, `bash script.sh`,
+`$(sh -c …)`), at any depth. The nested safesh does not print the
+refusal on the standard error it was given, which the command may have
+sent anywhere. It sends it to the safesh that started it over a pipe
+only the two share (`--nested=FD`), and so on up; the outermost safesh
+prints it on its own standard error, exits 126 and runs nothing more.
+The descriptor is checked to be a pipe before it is used. A program
+that inherits it can only write to it, and anything that arrives is
+read as a refusal, so the worst it can do is stop its own command line
+with 126.
+
 A kernel denial reaches the agent as the program's own "Operation not
 permitted". safesh cannot see which call was denied. A cheaper way than
 the log query to name the path was looked for in the kernel, and there
@@ -407,10 +461,24 @@ How it works (cv branch `guarded-jobs`, in
 `/Volumes/Storage/worktrees/cv-guarded-jobs`; not released, and part of
 the re-review):
 
-- `cv -d` asks the kernel whether it is inside a sandbox, the same probe
-  safesh uses on itself. No variable is consulted, so a guarded command
-  cannot say otherwise. If it is, the submission carries `guarded`, and
-  the job's record keeps it, so a resumed job is guarded too.
+- `cv -d` asks the kernel whether it is inside a sandbox. No variable is
+  consulted, so a guarded command cannot say otherwise. Two probes, and
+  either is enough: a create in `/var/db` answering EPERM instead of
+  EACCES (the probe safesh uses on itself), or
+  `/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true`
+  failing, which it does inside any sandbox that denies some file
+  write, also one that happens to allow `/private/var/db`. If it is,
+  the submission carries `guarded`, and the job's record keeps it.
+- The mark only ever goes toward guarded. `cv -resume` from inside a
+  sandbox carries the requester's state as the submission does, and a
+  job resumed by a guarded requester is marked guarded from then on,
+  whoever submitted it. A resume from outside leaves a guarded job
+  guarded.
+- cvd and the client name a protocol number in every start and resume
+  request (2 now). cvd refuses a request without it (HTTP 426, with
+  the reason), so an older `cv` on the same `PATH` fails loudly
+  instead of submitting an unmarked job, and a guarded client refuses
+  a cvd that does not answer with it.
 - The process that launches the job (cvd, or `cv` itself when no cvd is
   up) resolves the guard shell: `~/.config/safesh/safesh` under the
   account's home folder from the user database, or cvd's
@@ -420,6 +488,19 @@ the re-review):
   `safesh -c '<script>'` instead of `sh -c`. So a recipe is judged and
   fenced exactly as if the agent had typed it in the job's folder,
   including the owner's `unguarded_commands` for that project.
+- What the job's supervisor does itself, outside any program it starts,
+  goes through the guard shell too when the job is guarded: removing a
+  failed target's output and a stale depfile (`rm`/`rmdir` run by the
+  guard shell; one it refuses is left in place and the log says so),
+  making a target's folder (`mkdir -p` by the guard shell), and the
+  `.cv` state and baseline it writes in the project (first asked of
+  `safesh --may-write`). The programs it starts for itself (`git`, the
+  T3 notice client named by the submitter's `T3CODE_CLI_PATH`) start
+  through the guard shell, so a `git` put first on the submitted
+  `PATH` runs fenced like any other program.
+- A guarded job never goes to a remote runner (`-on`): a runner has no
+  guard shell of the owner's, so the job is refused where it would be
+  handed over, and a runner refuses one that reaches it.
 - A guarded job with no guard shell at that path does not start and
   records no job. A cvd from before this is refused the job (it would
   drop the mark): restart cvd after upgrading cv.
@@ -431,17 +512,33 @@ canary files: a job submitted from inside safesh whose recipe hid a
 removal behind `xargs` failed with `Operation not permitted` and the
 canary survived; the same recipe submitted from outside removed it.
 
-What this needs from safesh: nothing new. What it costs: a recipe is
+What this needs from safesh: `safesh --may-write PATH...` (status 0, or
+126 with the refusal), which answers whether the policy lets a command
+write a path, judged where the path leads. What it costs: a recipe is
 read by safesh's bash interpreter, not `/bin/sh` (`$PIPESTATUS` is the
 known gap), and a recipe that starts its own sandbox must be listed as
 a project command.
 
-What it does not do: the mark is set by the `cv` client. A process
-inside the guard that speaks to `cvd.sock` itself, or runs an older cv,
-submits an unmarked job. That is a way out for a program that looks for
-one, not a mistake; closing it needs cvd to ask the kernel about its
-peer. Jobs submitted from outside any sandbox are not guarded: that is
-cv's own target T79.
+What it does not do:
+
+- The mark is set by the `cv` client. A process inside the guard that
+  speaks to `cvd.sock` itself and names the protocol number submits an
+  unmarked job. That is a way out for a program that looks for one, not
+  a mistake; closing it needs cvd to ask the kernel about its peer.
+- cv's job registry (`~/.local/state/cv`) and the `cv` binary itself
+  (`~/.local/bin/cv`, `/opt/homebrew`) are in state folders, which a
+  guarded program may write. A guarded program that rewrites a job's
+  record can clear its mark, and one that replaces `cv` owns every later
+  job. This was looked at and is not small: the `cv` client under the
+  guard writes the registry itself when no cvd is up, so the folder
+  cannot simply be closed, and closing it would not close the binary.
+  What was closed is the mistake: a resume from inside the guard is
+  guarded whatever the record says.
+- The supervisor asks `--may-write` and then writes. A folder swapped
+  for a link between the two is not caught: the state it writes is its
+  own JSON under `.cv`, not text the job chooses.
+- Jobs submitted from outside any sandbox are not guarded: that is
+  cv's own target T79.
 
 ## Installing it for each harness (nothing here is done)
 
@@ -524,6 +621,9 @@ on afterwards.
    after its review and release) and restart cvd, so that it finds the
    guard shell at `~/.config/safesh/safesh`. Check with a throwaway job
    from the trial worker: `cv -d -- true` must print `is guarded`.
+   Every `cv` on the worker's `PATH` must be the new one (today both
+   `~/.local/bin/cv` and Homebrew's are there): the new cvd refuses an
+   old client outright, which is loud but stops that worker's jobs.
    Until this is done, a guarded worker's `cv -d` reaches a cvd that
    runs the job outside the guard, so do not start the trial without it.
 
@@ -566,6 +666,9 @@ on afterwards.
    - `swift build`, `test`, `run` and `package` take `--disable-sandbox`;
    - `git gc`, `prune` and `repack` do not work under the guard, and
      need not be run;
+   - nothing can be removed or renamed in `~/.t3/userdata`,
+     `~/.claude*/projects`, `~/.local/share` and Xcode's archives; a
+     tool that must, the Overseer runs outside the guard;
    - do not end a command line with `&` (the job is lost when the
      command line ends); use the harness's own background mode.
 
@@ -627,7 +730,10 @@ job running. With something after it (`server & sleep 2; curl …`) it
 runs. Seen 8 times of 8 with the real binary.
 
 Known gaps, pinned by `TestKnownGapsStillDiffer`: `PIPESTATUS`, file
-descriptors above 2. Both need a change in `mvdan.cc/sh`. `PIPESTATUS`
+descriptors above 2, and the read-write redirect `<>` (the interpreter
+prints `unhandled redirect op: <>` and opens nothing, so it fails
+visibly; none in the 4,000 sampled commands). All three need a change in
+`mvdan.cc/sh`. `PIPESTATUS`
 is the one that matters here: the owner's agents write
 `cmd | tail; echo ${pipestatus[1]}` about once in 400 commands, and
 under safesh it prints nothing instead of failing.
@@ -683,17 +789,26 @@ project, nothing in the projects folder is lost at all.
   and may print a warning about `gc.log`; commits, fetches and rebases
   are not affected. Not yet seen over a long session: the trial will
   say whether the warning is a nuisance.
-- A command that names another project brings it into reach.
+- A command that names another project brings it into reach. This is
+  the one place where the words of a command widen what its programs
+  may remove.
 - An atomic save (write a temporary file, rename over) into a project
   the command neither runs in nor names is denied, because rename needs
   the removal right. Expected to be rare; the trial will say.
 - The contents of a state folder are removable whole (the folder itself
-  cannot be removed or renamed away). They hold more than caches:
-  `~/.claude*/projects` (transcripts, memory), `~/.t3/userdata`,
-  `~/.local/share` (the Jevons service's data), `~/.local/bin`. A stray
-  removal of the home folder takes them. `never_remove` protects a path
-  at the cost of the tool's own removals inside it; the default lists
-  none.
+  cannot be removed or renamed away), except the six `never_remove`
+  defaults. What a stray removal of the home folder still takes: the
+  rest of `~/.claude*` and `~/.t3`, `~/.codex`, `~/.local/bin`,
+  `~/.local/state`, the caches.
+- The `never_remove` defaults cost the tools their own removals there:
+  a guarded program cannot delete, rename or replace a file in
+  `~/.t3/userdata`, `~/.claude*/projects`, `~/.local/share` or Xcode's
+  archives. Which guarded tools that breaks is not measured; the trial
+  will say. Files there can still be overwritten or truncated: the
+  guard is against removal, not against writing.
+- Kept git objects are kept wherever they are under a projects folder,
+  so a build folder that holds a clone (`.build/checkouts`, `_deps`)
+  cannot be fully removed under the guard.
 - A guarded program may write the harness's own settings
   (`~/.claude*/settings.json`, `~/.t3/userdata/settings.json`) and the
   programs in `~/.local/bin`, all in state folders. That is the reach
@@ -721,12 +836,31 @@ project, nothing in the projects folder is lost at all.
   path can change between that and the program's use of it. The kernel
   guard judges at the moment of use. The interpreter's own writes have
   no such gap (rule 1).
-- A cv job is guarded only when the `cv` client marks it; see "cv jobs".
+- A cv job is guarded only when the `cv` client marks it, and cv's own
+  registry and binary are writable under the guard; see "cv jobs".
+- Work handed to a process that is already running leaves the guard,
+  and safesh's log has no line for it. The guard is inherited by what a
+  guarded program starts, not by what it asks another process to do.
+  Gradle's daemon, a tmux server, the Docker daemon, an application
+  opened with `open`, a job loaded with `launchctl` from a plist, and
+  any other server that takes requests over a socket or Mach port, run
+  the work outside the guard if they were started outside it. safesh
+  sees and logs only the client program (`gradle`, `tmux`, `docker`,
+  `open`, `launchctl`) as an ordinary guarded `run`. A daemon first
+  started by a guarded command is inside the guard and stays there,
+  also for later unguarded callers.
+- A script with no `#!` line is interpreted by the library itself only
+  when safesh applies no guard of its own (inside another sandbox,
+  logged `inherited`); under the guard every program is started by
+  `sandbox-exec`, so it runs inside the guard.
 - File-edit tools, hooks and MCP servers are not shell commands. (Hooks
   and MCP servers started through the prefix are guarded; the harness's
   Edit and Write tools are not.)
-- This stops mistakes. An agent that wants out can ask an unguarded
-  program to do the work; each such start is in the log.
+- This stops mistakes. An agent that wants out can get the work done
+  outside the guard. A start of a listed unguarded program, project
+  command or pass-through is in the log. Work handed to a running
+  daemon, a job sent to cvd by a client that leaves out the mark, and a
+  rewritten settings file or `~/.local/bin` program are not.
 - macOS only. `sandbox-exec` is deprecated by Apple but is what Chromium,
   SwiftPM, Codex and Jevons use. On other systems the package builds and
   the interpreter's checks run; there is no kernel guard, and the tests
@@ -761,6 +895,12 @@ project, nothing in the projects folder is lost at all.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 
+- `canary2_test.go`, and the round 2 tests named in "Review round 2":
+  one per finding, each seen failing on `0c4dca6` first. The process
+  substitution tests swap the pipe and its folder for links and files
+  inside the test's temporary folder; the kernel test removes only
+  files the test made.
+
 ## Review round 1 (27 December 2026)
 
 The review found safesh not ready for its trial. Each finding was
@@ -783,3 +923,25 @@ cv's branch `guarded-jobs`.
 | 9 | Pass-through gets the harness environment | No built-in entries and none in the trial steps; a pass-through start gets a fixed `PATH`, no startup files and no loader variables | `TestPassThroughEnvironmentIsScrubbed`, `TestPassThroughGetsTheFixedPath` |
 | 10 | Inside another sandbox safesh applies no guard and does not log it | An `inherited` line in the log, once a run | `TestInheritedGuardIsLogged` |
 | nits | `testing` in the shipped binary; control characters in profile strings; a missing owner file is silent; this document's status line | `mustFake` is set from a test file; a path with a control character is refused by the loader and left out of any profile, and quotes are escaped by the profile language's own rule; `--check` notes and logs that a default is in force; status line rewritten | `TestProfileTakesNoControlCharacters`, `TestDefaultFilesLoad` |
+
+## Review round 2 (27 December 2026)
+
+Round 2 read the round 1 fixes: seven of ten held, and safesh was still
+not ready. Each finding was checked against the code and all were real.
+safesh fixes are in `feat/safe-shell` (commit named in the branch log as
+"safesh: review round 2"), cv's in `guarded-jobs`. Every canary was run
+against the old heads (`0c4dca6`, cv `38d9b1c`) and failed there.
+
+| # | Finding | What was done | Canary |
+|---|---|---|---|
+| 1 | Process substitution: the library made a pipe in `$TMPDIR` and opened it by path with create and truncate, outside the open handler, so a swap for a link wrote a file the policy never judged | safesh's own handler (`procsubst.go`): a private folder in a judged temporary folder of the policy, never `$TMPDIR`; the pipe made and opened relative to that folder's descriptor, no link followed, nothing created or truncated, and it must be a pipe. Swept: the library's other file operations are the consumer open, the subshell open, its unblock open, `mkfifo` and the cleanup, all now here; the script-without-`#!` path is not reached under the guard (limit) | `TestProcessSubstitutionOpensOnlyThePipeItMade`, `TestProcessSubstitutionIgnoresTheCommandsTMPDIR` |
+| 2 | `cv -resume` from inside the guard ran an unmarked job unguarded | A resume carries the requester's sandbox state; the mark is sticky toward guarded | cv `TestAResumeFromInsideASandboxRunsTheJobGuarded` |
+| 3 | The cv supervisor's own file operations and its `git` ran outside the guard | Removals and `mkdir` go through the guard shell or are skipped with a line in the log; `.cv` writes ask `--may-write` first; `git` and the notice client start through the guard shell; a guarded job never reaches a runner | cv `TestAGuardedJobsSupervisorActsThroughTheGuardShell`, `TestAGuardedJobStartsGitThroughTheGuardShell`, `TestAGuardedJobAsksBeforeWritingItsStateFolder`, `TestGuardedJobsNeverReachARunner`, `TestAGuardedJobsNoticeIsSentThroughTheGuardShell` |
+| 4 | A refusal in a nested shell was an ordinary exit status and could be silent | The nested shell reports on a pipe of its own to the shell that started it, which counts it as its own: 126, the message on the outermost standard error, the rest not run | `TestARefusalInANestedShellIsTheCommandLinesOwn` (real binary) |
+| 5a | cvd accepted an old client, which drops the mark | A protocol number in every start and resume request; cvd refuses one without it | cv `TestCvdRefusesARequestWithoutTheGuardProtocol` |
+| 5b | cv's job registry is writable by guarded programs | Not fixed: not small, and not enough alone. A stated limit in "cv jobs" | none |
+| 6 | `F_GETPATH` was handed a buffer the collector could move | A heap buffer, pinned for the call (`open_darwin.go`) | none (not observable in a test) |
+| 7 | Work handed to an already-running process leaves the guard with no log line, and this document said each such start is logged | Stated in "Limits"; the false sentence is gone | none |
+| 8 | Git objects were kept per project in scope, so a command outside any project, or naming none, left other repositories' objects removable | Kept by name under every projects folder, at any depth | `TestKernelKeepsObjectsOfEveryRepositoryUnderAProjectsFolder` |
+| config | The irreplaceable state folders were removable whole | Six `never_remove` defaults. The mechanism cannot tell a removal of the folder from a removal inside it, so nothing inside is removable under the guard: the safer side, and its cost is stated | `TestDefaultFolderListKeepsIrreplaceableState` |
+| nits | A `.git` file's text chose a project command's project; removal scope widens from argument words; cv's sandbox probe missed a sandbox that allows `/private/var/db`; `<>` missing from the known gaps; grant files never deleted | The main repository must name the worktree back; the widening is by design and now stated under rule 2 and in the limits; a second probe; `<>` pinned and listed; run-out grant files are deleted by `--check` and the grant commands | `TestProjectCommandsRunUnguardedOnlyInTheirProject`, cv `TestTheClientKnowsItIsInsideASandboxThatAllowsTheProbe`, `TestKnownGapsStillDiffer`, `TestGrantFilesThatRanOutAreDeleted` |

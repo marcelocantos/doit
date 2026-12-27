@@ -393,6 +393,44 @@ func (p *Policy) readGrant(file, home string, now time.Time, closed []string) (*
 	return &Grant{Path: path, Remove: f.Remove, Until: until, Reason: f.Reason, GrantedBy: f.GrantedBy, File: file}, nil
 }
 
+// PruneGrants deletes the grant files that have run out and returns
+// them. A file is deleted only when it reads as a grant and its time
+// has passed; one with a fault stays, for --check to list. It is called
+// where the owner or the Overseer runs safesh at their own shell
+// (--grant, --revoke, --grants, --check), never for a command.
+func PruneGrants(files Files, now time.Time) []string {
+	entries, err := os.ReadDir(files.Grants)
+	if err != nil {
+		return nil
+	}
+	var gone []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		file := filepath.Join(files.Grants, e.Name())
+		if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var f grantFile
+		if strict(data, &f) != nil {
+			continue
+		}
+		until, err := time.Parse(time.RFC3339, f.Until)
+		if err != nil || until.After(now) {
+			continue
+		}
+		if os.Remove(file) == nil {
+			gone = append(gone, file)
+		}
+	}
+	return gone
+}
+
 // WriteGrant records a grant in the grants folder and returns it. The
 // caller is the owner or the Overseer at their own shell: see the
 // command's --grant. The result is checked by loading it back, so a
