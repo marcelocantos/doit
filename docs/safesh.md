@@ -1,11 +1,9 @@
 # safesh: a safe shell for agents (prototype)
 
-Status: on branch `feat/safe-shell`, after round 2 of its security
-review (27 December 2026). Round 1 found it not ready for the one-worker
-trial; round 2 found seven of the ten round 1 fixes holding and still
-not ready. The findings and what was done about each are in "Review
-round 1" and "Review round 2" at the end. Round 3 is the last and reads
-only the round 2 changes; it comes before the trial. Not
+Status: on local `master`, not released. The third and last round of its
+security review (27 December 2026) passed it for the one-worker trial
+with four conditions; "Review round 3" at the end says which are met.
+Rounds 1 and 2 and what was done about each finding are there too. Not
 installed, not on any PATH, not registered in any harness. Measurements
 are from 27 December 2026 on the owner's Mac (macOS 26, Claude Code
 2.1.358).
@@ -460,9 +458,8 @@ daemon outside every sandbox, which is the 24 December class one hop
 removed, and the earlier trial steps made it worse by listing
 `[cv, -d, gate]` as an unguarded command. That entry is gone.
 
-How it works (cv branch `guarded-jobs`, in
-`/Volumes/Storage/worktrees/cv-guarded-jobs`; not released, and part of
-the re-review):
+How it works (merged to cv's local `master` on 27 December 2026; not
+released):
 
 - `cv -d` asks the kernel whether it is inside a sandbox. No variable is
   consulted, so a guarded command cannot say otherwise. Two probes, and
@@ -620,8 +617,8 @@ this trial with four conditions; they and what is still open are in
    gate's own recipes meet these entries when cvd runs them. Each entry
    is a door for that one command; see the limits.
 
-3. Install the cv that guards submitted jobs (branch `guarded-jobs`,
-   after its review and release) and restart cvd, so that it finds the
+3. Install the cv that guards submitted jobs (the first release after
+   v0.36.0, which does not have it) and restart cvd, so that it finds the
    guard shell at `~/.config/safesh/safesh`. Check with a throwaway job
    from the trial worker: `cv -d -- true` must print `is guarded`.
    Every `cv` on the worker's `PATH` must be the new one (today both
