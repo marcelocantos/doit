@@ -1,11 +1,14 @@
 # safesh: a safe shell for agents (prototype)
 
-Status: on local `master`, not released. The third and last round of its
-security review (27 December 2026) passed it for the one-worker trial
-with four conditions; "Review round 3" at the end says which are met.
-Rounds 1 and 2 and what was done about each finding are there too. Not
-installed, not on any PATH, not registered in any harness. Measurements
-are from 27 December 2026 on the owner's Mac (macOS 26, Claude Code
+Status: released in doit v0.10.0, with the cv that guards submitted jobs
+(cv v0.37.0), and in a one-worker trial since 27 December 2026. It is
+installed in `~/.config/safesh` on the owner's Mac, with its two policy
+files, and is the shell of one T3 provider instance, `claudeSafesh`; no
+other harness or instance uses it. The third and last round of its
+security review (27 December 2026) passed it for that trial with four
+conditions; "Review round 3" at the end says which are met. Rounds 1 and
+2 and what was done about each finding are there too. Measurements are
+from 27 December 2026 on the owner's Mac (macOS 27.2.1, Claude Code
 2.1.358).
 
 ## What it is
@@ -176,7 +179,11 @@ a project, so git's own renames work there.
   given by name, a log inside a writable folder) stops safesh: every
   command exits 126 with the reason. A weaker policy is never put in
   its place. Only a file that does not exist means the default.
-- `safesh --check` reads the files in force. It warns (status 1) about
+- `safesh --check` reads the files in force. It fails (status 3, a
+  `fault:` line) when the guard cannot be relied on: the kernel does not
+  mark it for cv, or safesh is inside another sandbox and would apply no
+  guard of its own. The launcher starts no session on that. It warns
+  (status 1) about
   what the loader allows and the owner should fix: the safesh binary, an
   unguarded program, the program of a project command, or the program
   or a file named by a pass-through command, in a folder commands may
@@ -459,11 +466,15 @@ daemon outside every sandbox, which is the 24 December class one hop
 removed, and the earlier trial steps made it worse by listing
 `[cv, -d, gate]` as an unguarded command. That entry is gone.
 
-How it works (merged to cv's local `master` on 27 December 2026, the
-mark on cv's branch `worker/guard-mark`; not released):
+How it works (cv v0.37.0):
 
+- safesh also sets `CV_GUARDED=1` for every program it guards, which cv
+  honours. It is a second layer for a guard whose mark is wrong. It can
+  only add the mark: a command can unset it, and then the kernel's answer
+  below still marks the job. A program safesh lets out of the guard does
+  not get it, and neither does one inside a sandbox safesh did not make.
 - `cv -d` asks the kernel whether it is inside safesh's guard, and not
-  some other sandbox. No variable is consulted, and macOS applies no
+  some other sandbox. No variable can say it is not, and macOS applies no
   second sandbox inside a first, so a guarded command cannot get another
   answer. cv tries to create two files in `/private/var/db`, a folder
   only root can write, so nothing is created. Every safesh profile ends
@@ -489,7 +500,8 @@ mark on cv's branch `worker/guard-mark`; not released):
   whenever it finds itself in an unmarked sandbox; if the shell does not
   name the mark, cv guards the job anyway and says why. `safesh --check`
   asks the kernel from inside its own profile at every session start and
-  warns if the two answers are not the pair above.
+  fails if the two answers are not the pair above, so the launcher starts
+  no session whose jobs would run unguarded.
 - The mark only ever goes toward guarded. `cv -resume` from inside a
   sandbox carries the requester's state as the submission does, and a
   job resumed by a guarded requester is marked guarded from then on,
@@ -561,12 +573,14 @@ What it does not do:
 - Jobs submitted from outside any sandbox are not guarded: that is
   cv's own target T79.
 
-## Installing it for each harness (nothing here is done)
+## Installing it for each harness
+
+Only the T3 → Claude route is in use (the trial).
 
 | Harness | Route | Verified |
 |---|---|---|
 | Claude Code | `CLAUDE_CODE_SHELL_PREFIX=/path/safesh-prefix` in the process environment or the `env` block of settings. Claude runs `prefix '<its wrapper>'`; the wrapper sources a shell snapshot, runs `eval '<agent command>'` and writes the working folder to a file. safesh interprets that wrapper as is. | Yes, by a throwaway `claude -p` through the launcher. Hooks and MCP server commands also go through the prefix; see the pass-through list. The binary's strings say Claude vouches for a prefix only when it is an absolute path outside what the session can write. |
-| T3 → Claude | A provider instance whose `binaryPath` is the launcher `cmd/safesh/claude-safesh`, which checks the policy, exports the variable and runs `claude`. One worker can be trialled without touching Claude's settings. Steps below. | The launcher is tested by hand with a throwaway `claude -p` on haiku (below). Not registered in T3: whether T3 starts a shell script as `binaryPath` is the first thing the trial shows. |
+| T3 → Claude | A provider instance whose `binaryPath` is the launcher `cmd/safesh/claude-safesh`, which checks the policy, exports the variable and runs `claude`. One worker can be trialled without touching Claude's settings. Steps below. | Registered as `claudeSafesh`; T3 starts the shell script as `binaryPath`, and a worker runs under it. |
 | Codex | Codex runs the user's login shell by absolute path; no config key changes that. Its `exec_command` tool takes a `shell` argument the model may set, which is asking the model, not enforcing. Use Codex's own seatbelt mode (`sandbox_mode = "workspace-write"` with writable roots generated from the same policy file). | Read from the 0.179.0 binary only. Nothing run. |
 | Cursor | Unknown. `cursor-agent` is a Node program; how it picks a shell is not established. | No. |
 | PATH entry named `bash` | Catches `bash -c` and `bash script` inside any command, in every harness, but not the harness's own first shell, which is started by absolute path. Worth having only as a second layer. | By reasoning; the prefix test shows the absolute path. |
@@ -593,15 +607,18 @@ Claude's wrapper now starts one program of its own before each command
 (an `rm` shim it puts on PATH), so each agent command costs one more
 guarded start, about 8 ms.
 
-## Enabling the one-worker trial (nothing here is done)
+## The one-worker trial
 
-The security review's third round (27 December 2026) passed safesh for
+Live since 27 December 2026: the provider instance `claudeSafesh`, the
+binary and launcher in `~/.config/safesh`, `~/.config/writ/folders.yaml`,
+`~/.config/safesh/policy.yaml` (nothing let out of the guard) and the
+deny rules of step 5. The security review's third round passed safesh for
 this trial with four conditions; they and what is still open are in
-"Review round 3" below. These steps are for whoever switches it on.
+"Review round 3" below. The steps are how it was set up, and how to set
+it up again or move it to a later release.
 
 1. Place the three files in a folder no command can write, from the
-   doit release that carries safesh (the first after v0.9.0; set `V` to
-   its tag). The macOS archive of a release holds `doit`, `safesh` and
+   doit release, v0.10.0 or later (set `V` to its tag). The macOS archive of a release holds `doit`, `safesh` and
    the launcher `claude-safesh`:
 
    ```sh
@@ -615,10 +632,10 @@ this trial with four conditions; they and what is still open are in
    ```
 
    The archive is unpacked straight into that folder, so the binary is
-   never in a folder a guarded command can write. For the same reason do
-   not copy it from Homebrew: `brew install marcelocantos/tap/doit` keeps
-   a copy in the keg (`$(brew --prefix doit)/libexec`, not on `PATH`),
-   and `/opt/homebrew` is a folder the default list lets commands write.
+   never in a folder a guarded command can write. The Homebrew formula
+   does not carry safesh, for the same reason: `/opt/homebrew` is a folder
+   the default list lets commands write. (The formula published for
+   v0.10.0 still has a copy in its keg; do not install from it.)
    `safesh --check` warns when the binary it runs from is in such a
    folder.
 
@@ -656,8 +673,8 @@ this trial with four conditions; they and what is still open are in
    gate's own recipes meet these entries when cvd runs them. Each entry
    is a door for that one command; see the limits.
 
-3. Install the cv that guards submitted jobs (the first release after
-   v0.36.0, which does not have it) and restart cvd, so that it finds the
+3. Install the cv that guards submitted jobs (v0.37.0 or later) and
+   restart cvd, so that it finds the
    guard shell at `~/.config/safesh/safesh`. Check with a throwaway job
    from the trial worker: `cv -d -- true` must print `is guarded`.
    Every `cv` on the worker's `PATH` must be the new one (today both
@@ -667,7 +684,8 @@ this trial with four conditions; they and what is still open are in
    runs the job outside the guard, so do not start the trial without it.
 
 4. Check it: `~/.config/safesh/safesh --check` must print `ok` (notes
-   are fine; any `warning:` line is to be fixed first), and
+   are fine; any `warning:` line is to be fixed first, and a `fault:`
+   line stops the launcher), and
    `~/.config/safesh/safesh --explain` shows the policy from a folder.
 
 5. Keep Claude's own file tools off the owner's files and the grants.
@@ -693,9 +711,9 @@ this trial with four conditions; they and what is still open are in
    }
    ```
 
-   The launcher runs `safesh --check` at each start, prints any warning
-   on its standard error and starts the session anyway; a policy safesh
-   refuses stops it.
+   The launcher runs `safesh --check` at each start and prints any
+   warning on its standard error before starting the session; a fault, or
+   a policy safesh refuses, stops it (exit 126, with the reason).
 
 7. Start one worker on that instance. Tell it in its brief:
    - commands run under safesh, and a refusal is final;
@@ -727,8 +745,8 @@ this trial with four conditions; they and what is still open are in
    `inherited` and `grant` lines, and exit statuses that differ from
    what the worker expected.
 
-A launcher that cannot find safesh, or whose files safesh refuses, does
-not start Claude and says why (exit 126).
+A launcher that cannot find safesh, whose files safesh refuses, or whose
+`--check` reports a fault, does not start Claude and says why (exit 126).
 
 ### Rollback
 
@@ -931,7 +949,8 @@ project, nothing in the projects folder is lost at all.
 - macOS only. `sandbox-exec` is deprecated by Apple but is what Chromium,
   SwiftPM, Codex and Jevons use. On other systems the package builds and
   the interpreter's checks run; there is no kernel guard, and the tests
-  there have not been run for this change (CI is Linux).
+  the guard there is never applied; CI (Linux) runs the tests that need
+  no seatbelt.
 
 ## Tests
 
@@ -958,7 +977,9 @@ project, nothing in the projects folder is lost at all.
 - `cmd/safesh/e2e_test.go`: the real binary, as a test build whose
   folder list opens one canary folder, started by the name
   `safesh-prefix` and through the launcher script: nested shells, the
-  forged grant, the refusal in a subshell, the launcher's warnings.
+  forged grant, the refusal in a subshell, the launcher's warnings. Like
+  `guard_test.go` it skips inside a sandbox, so a run from under safesh
+  does not cover it.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 

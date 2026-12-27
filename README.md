@@ -32,10 +32,9 @@ guardrails beyond the user clicking "allow". doit sits in between, providing:
 brew install marcelocantos/tap/doit
 ```
 
-On macOS the release archive, and the formula's keg, also carry `safesh`,
-a prototype guard shell for agents, and its launcher. It is not put on
-`PATH`; [docs/safesh.md](docs/safesh.md) says what it is and where it has
-to be installed to be of use.
+The formula installs `doit` alone. The macOS release archive also carries
+`safesh`, a prototype guard shell for agents, and its launcher;
+[docs/safesh.md](docs/safesh.md) says what it is and how to install it.
 
 ### From source
 
@@ -147,8 +146,8 @@ Rules judge what `sh -c` will run, not the text as written. doit reads the
 command the way the shell does: every simple command it can run (after
 `&&`, `||`, `;`, `|`, `&` and newlines, inside `( )`, `{ }`, `if`/`for`/
 `while`/`case`, function bodies, `$( )`, backquotes and here-documents,
-behind `sudo`, `env`, `command`, `exec`, `nice`, `nohup`, `time` and the
-like, inside `eval` and `sh -c` strings, as the command `xargs` and
+behind `sudo`, `env`, `command`, `exec`, `nice`, `nohup`, `time`,
+`busybox`, `coreutils` and the like, inside `eval` and `sh -c` strings, as the command `xargs` and
 `find -exec` run, and after git's global options and `-c alias.*`), with
 quotes removed. So `rm -rf '/'`, `rm -rf /"usr"` and `echo ok && sudo rm
 -rf /` are the permanently blocked `rm -rf /` and `rm -rf /usr`, and
