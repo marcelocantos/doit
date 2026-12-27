@@ -15,7 +15,9 @@ import (
 type Event struct {
 	Time string `json:"ts"`
 	PID  int    `json:"pid"`
-	// Kind is "run" (one per invocation), "refused" (a policy refusal),
+	// Kind is "run" (one per invocation, written when the status is
+	// given), "left-running" and "finished" (work still going at that
+	// moment, and its end), "refused" (a policy refusal),
 	// "unguarded" (a self-sandboxing program started outside the kernel
 	// guard), "passthrough" (a harness command the owner listed, run by
 	// the system shell as it is) or "grant" (an opening given or taken

@@ -67,7 +67,7 @@ type SessionContext struct {
 }
 
 // Evaluate asks the LLM whether to allow, deny, or escalate the request.
-// If req.Retry is true, the command is allowed immediately without an LLM call.
+// req.Retry changes nothing here: it is not proof of a human decision.
 func (l *Level3) Evaluate(ctx context.Context, req *Request) *Result {
 	result, _ := l.EvaluateWithEvidence(ctx, req, nil, 0)
 	return result
@@ -90,14 +90,6 @@ func (l *Level3) EvaluateWithEvidence(ctx context.Context, req *Request, session
 }
 
 func (l *Level3) evaluate(ctx context.Context, req *Request, session *SessionContext, maxChars int) (*Result, *CascadeEvidence) {
-	if req.Retry {
-		return &Result{
-			Decision: Allow,
-			Level:    3,
-			Reason:   "--retry bypasses Level 3",
-		}, nil
-	}
-
 	// Tier 1: fast model triage.
 	fastResult, fastEv := l.callLLM(ctx, req, session, l.fast, true, maxChars)
 	ev := &CascadeEvidence{Fast: fastEv}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"mvdan.cc/sh/v3/interp"
@@ -167,12 +168,9 @@ func (sc *scratch) release(name string) {
 	}
 }
 
-// finish is called when the command line has ended. Every statement
-// has finished, so each pipe has been opened by whoever was going to
-// open it; a background job still running holds its end open and needs
-// the name no longer. The names and the folder go now, so that nothing
-// is left behind when the process ends before such a job does. The
-// descriptors stay until the last substitution lets go.
+// finish is called when the command line and everything it left running
+// have ended, or been given up on. Any pipe still there, and the folder,
+// go now; the descriptors stay while a substitution still holds them.
 func (sc *scratch) finish() {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -235,7 +233,11 @@ func (s *shell) procSubst(ctx context.Context, op syntax.ProcOperator) (*interp.
 		return nil, fmt.Errorf("safesh: process substitution %v is not supported", op)
 	}
 	sc := &s.scratch
-	name, path, dir, err := sc.pipe(s.o.Policy)
+	pol, ok := s.policy(interp.HandlerCtx(ctx).Dir)
+	if !ok {
+		return nil, errRefused
+	}
+	name, path, dir, err := sc.pipe(pol)
 	if err != nil {
 		// The library prints this and would run the command with the
 		// word missing. A command line that cannot be run as written is
@@ -246,17 +248,28 @@ func (s *shell) procSubst(ctx context.Context, op syntax.ProcOperator) (*interp.
 		}
 		return nil, err
 	}
+	// The status of the line waits for what a >(…) writes.
+	writes := op == syntax.CmdOut && !s.detachedSubst[interp.HandlerCtx(ctx).Pos]
+	if writes {
+		s.writers.Add(1)
+	}
 	return &interp.ProcSubstFile{
 		Path: path,
 		OpenSubshell: func(ctx context.Context) (io.ReadWriteCloser, error) {
 			// Blocks until the other end is opened. If it never is, the
 			// statement ending opens both ends for a moment, which does
-			// not block, and this open then returns.
+			// not block, and this open then returns. A pipe moved or
+			// replaced meanwhile cannot be reached by its name, and this
+			// open would never return.
 			opened := make(chan struct{})
 			stop := context.AfterFunc(ctx, func() {
 				if f, err := openPipe(dir, name, path, unix.O_RDWR|unix.O_NONBLOCK); err == nil {
-					<-opened
-					f.Close()
+					defer f.Close()
+				}
+				select {
+				case <-opened:
+				case <-time.After(strandedAfter):
+					s.strand(path)
 				}
 			})
 			f, err := openPipe(dir, name, path, flag)
@@ -281,6 +294,9 @@ func (s *shell) procSubst(ctx context.Context, op syntax.ProcOperator) (*interp.
 			return f, nil
 		},
 		Cleanup: func() error {
+			if writes {
+				s.writers.Add(-1)
+			}
 			sc.release(name)
 			return nil
 		},

@@ -1,11 +1,14 @@
 # safesh: a safe shell for agents (prototype)
 
-Status: on local `master`, not released. The third and last round of its
-security review (27 December 2026) passed it for the one-worker trial
-with four conditions; "Review round 3" at the end says which are met.
-Rounds 1 and 2 and what was done about each finding are there too. Not
-installed, not on any PATH, not registered in any harness. Measurements
-are from 27 December 2026 on the owner's Mac (macOS 26, Claude Code
+Status: released in doit v0.10.0, with the cv that guards submitted jobs
+(cv v0.37.0), and in a one-worker trial since 27 December 2026. It is
+installed in `~/.config/safesh` on the owner's Mac, with its two policy
+files, and is the shell of one T3 provider instance, `claudeSafesh`; no
+other harness or instance uses it. The third and last round of its
+security review (27 December 2026) passed it for that trial with four
+conditions; "Review round 3" at the end says which are met. Rounds 1 and
+2 and what was done about each finding are there too. Measurements are
+from 27 December 2026 on the owner's Mac (macOS 27.2.1, Claude Code
 2.1.358).
 
 ## What it is
@@ -176,7 +179,11 @@ a project, so git's own renames work there.
   given by name, a log inside a writable folder) stops safesh: every
   command exits 126 with the reason. A weaker policy is never put in
   its place. Only a file that does not exist means the default.
-- `safesh --check` reads the files in force. It warns (status 1) about
+- `safesh --check` reads the files in force. It fails (status 3, a
+  `fault:` line) when the guard cannot be relied on: the kernel does not
+  mark it for cv, or safesh is inside another sandbox and would apply no
+  guard of its own. The launcher starts no session on that. It warns
+  (status 1) about
   what the loader allows and the owner should fix: the safesh binary, an
   unguarded program, the program of a project command, or the program
   or a file named by a pass-through command, in a folder commands may
@@ -211,12 +218,68 @@ a shell that is not under safesh. That writes one file in
 `~/.config/safesh/grants/` and one `grant` line in the log. From then
 until its time, every safesh on the machine treats the path as a
 `write_no_remove` folder, or with `--remove` as a state folder (what is
-inside may be removed; the path itself never). Each `run` line in the
-log lists the granted paths in force, and `safesh --explain` shows
-them. A grant runs out by the clock. Its file is deleted the next time
-`safesh --check`, `--grants`, `--grant` or `--revoke` runs outside the
-guard (the launcher runs `--check` at each session start), with one
-`grant` line in the log; a command never deletes one.
+inside may be removed; the path itself never). That includes a safesh
+already running a line: before each judgement it reads the owner's files
+again if a grant it holds has reached its time, or `folders.yaml`,
+`policy.yaml`, the grants folder or a grant file has changed. If they
+then cannot be loaded, everything further is refused. A save that is not
+atomic is waited out: a reload that fails is tried again for up to a
+second before anything is refused (a half-written file that happens to
+load is taken as written). A `folders.yaml` or `policy.yaml` that was
+there and is gone is such a failure; only a shell that starts on a
+machine without the file takes the built-in default. Each `run` line in
+the log lists the granted paths in force when the line started, and
+`safesh --explain` shows them. A grant runs out by the clock. Its file
+is deleted the next time `safesh --check`, `--grants`, `--grant` or
+`--revoke` runs outside the guard (the launcher runs `--check` at each
+session start), with one `grant` line in the log; a command never
+deletes one.
+
+**What is judged again, and what is not.** Judged by the policy in force
+at that moment:
+
+- each redirection, as it opens;
+- each program, before it starts, and its kernel profile is built then;
+- every file the shell holds open for writing, before each command
+  (builtins and functions too), and every 100 ms by the clock whenever a
+  grant has run out or an owner's file has changed. The clock is what
+  reaches what the shell writes with no command to judge: `(( ))`,
+  `declare -p`, a `set -x` trace, `${v:?text}`, an arithmetic error,
+  `time`, a `select` menu. A file is held by the redirection that opened
+  it, for as long as that lasts, and by every shell the command started
+  that was given it as standard output or error (`bash -c`, `sh -c`,
+  `bash script`, safesh by its path, `safesh-prefix`, at any depth), for
+  as long as that shell runs.
+
+When a held file may no longer be written, the line is stopped there,
+with a refusal: safesh points its own descriptor at nothing and
+interrupts the programs it started directly (they are killed two seconds
+later if still there). So `server >granted/log 2>&1 &` is stopped when
+the grant of that folder ends. A program started inside a nested shell
+(`bash script.sh`, `sh -c …`) may outlive the stop and keep writing, so
+a stop is not proof that nothing writes any more.
+
+Not judged again:
+
+- a program already running keeps the kernel profile it was started with
+  until it exits. That is inherent to `sandbox-exec`: a profile cannot be
+  changed from outside. Where no held file points there (a server,
+  a `python3` loop or `dd` that opened the path itself), it writes on;
+- what a program started is its own: stopping the line interrupts the
+  program safesh started, not that program's children (a nested shell's
+  script and programs included), and one that was
+  handed a redirected file and outlives its parent (`env sh -c 'daemon &'
+  >f`) keeps it;
+- a loop that only starts programs, with nothing held, is not stopped:
+  each program gets the new profile, and the guard refuses the write;
+- the standard streams the harness gave the outermost shell, which safesh
+  did not open;
+- what is written in the tenth of a second before the clock looks, in the
+  second a failing reload is waited out, or between one command's
+  judgement and its write.
+
+To cut off a running program, stop it; the log's `left-running` lines
+name the processes to look under.
 
 How an agent asks: a refused write tells it to say which path, for how
 long and why. The worker reports that to the Overseer, who decides.
@@ -237,7 +300,9 @@ Why an agent cannot take one:
 Seen for real with a test build: a command asking for its own grant, and
 a copy of the binary doing the same, both got 126 and wrote nothing; an
 outside grant let `touch` create a file in a canary folder and still
-refused its removal; after `--revoke` the write failed again.
+refused its removal; after `--revoke` a new write failed again, and so
+did the next write of each loop an earlier line had left running
+(`outlive_test.go`).
 
 What it trusts: whoever can write `~/.config/safesh/grants` can grant.
 That is every process not under safesh, and Claude Code's Edit and Write
@@ -282,7 +347,7 @@ others; the file's header says which tools read it.
 |---|---|
 | Builtins, expansion, control flow | The interpreter, in process |
 | `> file`, `>> file` | The path the kernel would reach is judged; that path is opened with no link followed and nothing truncated; the file the kernel says was opened is judged again; then it is truncated. See the two rules |
-| `<(…)`, `>(…)` | safesh makes the named pipe itself, not the library: in a folder of its own (`safesh-<random>`, mode 0700, made and opened without following a link) inside the first of the policy's temporary folders that opens and is judged writable, never in `$TMPDIR`, which the command can set. The pipe is made relative to that folder's descriptor, opened by name relative to it with no link followed, nothing created and nothing truncated, and the kernel must say the thing opened is a pipe. A file or link put in its place fails the open, and the command line stops with status 1. The pipes and the folder are removed when the command line ends |
+| `<(…)`, `>(…)` | safesh makes the named pipe itself, not the library: in a folder of its own (`safesh-<random>`, mode 0700, made and opened without following a link) inside the first of the policy's temporary folders that opens and is judged writable, never in `$TMPDIR`, which the command can set. The pipe is made relative to that folder's descriptor, opened by name relative to it with no link followed, nothing created and nothing truncated, and the kernel must say the thing opened is a pipe. A file or link put in its place fails the open, and the command line stops with status 1. The pipes and the folder are removed when the line and what it left running have ended |
 | `<> file` | Not supported by the interpreter: it prints `unhandled redirect op: <>` and opens nothing. A known gap |
 | External program | Policy check on the expanded arguments, then `sandbox-exec -p <profile> program …` |
 | `sh -c`, `bash -c`, `bash script` | Re-enters safesh, so the policy follows into nested shells. Under the launcher too, where safesh is reached by the name `safesh-prefix`. A refusal in the nested shell comes back to the shell that started it on a pipe of their own and is that shell's refusal: see "What an agent sees" |
@@ -303,7 +368,8 @@ Three rules the review took off the defaults, and why they stay off:
   needs no rule: `swift build --disable-sandbox` (and test, run,
   package) runs inside the guard. Seen on 27 December: without the flag
   `sandbox_apply: Operation not permitted`; with it, a package built and
-  ran under a write guard. The failure note says so.
+  ran under a write guard. The failure note says so, where the output is
+  a file safesh can read back (see "What an agent sees").
 - `~/.local/bin/codex` is in a folder commands may write.
 
 The rule for anything the owner does list: never trust a program, or a
@@ -392,9 +458,10 @@ Exit status 126, always: also when the refused step was inside `( … )`,
 `$( … )`, a pipeline, `… &` or `… || true`, where a shell would carry on
 or report some other status. The message goes to safesh's own standard
 error, so `2>/dev/null` on the command does not hide it. A refusal ends
-the whole command line (nothing more is started or opened, and programs
-still running are stopped), because what follows was written expecting
-the refused step to have happened.
+the whole command line (safesh starts and opens nothing more for it, and
+stops the programs it started directly that are still running; one started
+inside a nested shell may outlive the stop), because what follows was
+written expecting the refused step to have happened.
 
 The same holds when the refused step is in a shell the command started
 (`bash -c 'rm -f <protected>' 2>/dev/null; echo AFTER`, `bash script.sh`,
@@ -408,6 +475,25 @@ that inherits it can only write to it, and anything that arrives is
 read as a refusal, so the worst it can do is stop its own command line
 with 126.
 
+A refusal in work the line left running, after its status was given,
+cannot change that status, and there may be nobody left to tell: the
+second process has often let go of the standard streams by then, and the
+harness has stopped reading. It is logged, stops everything the line
+left running, and is kept in a file of the session's own beside the log
+(`safesh-late/<session>.jsonl`, outside every writable folder). The
+session's next command line says it, once, on standard error before
+anything else, naming the earlier command and its folder; a line still
+running when the refusal arrives (from a job inside a nested `bash -c`
+that had already returned) says it as it ends. The session is
+`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `CURSOR_TRACE_ID` as the
+outermost shell was given it, and it is handed down: what a command sets
+for a shell it starts does not move the notice. With none, the next such
+command line of any session says it. A notice nobody has come for in
+seven days is removed. Only an
+agent's command line takes these: not a hook or MCP server started
+through the prefix, nor a shell a command started. A job that ends
+within 100 ms of the line is still part of the status.
+
 A kernel denial reaches the agent as the program's own "Operation not
 permitted". safesh cannot see which call was denied. A cheaper way than
 the log query to name the path was looked for in the kernel, and there
@@ -420,22 +506,99 @@ is none:
   query takes 0.7 to 2.3 s), so the log query would not have named the
   path either.
 
-So the note after a failed guarded program is built from the command
-itself, at no cost unless a program fails: each path among its
-arguments that its guard denies, with the reason (read-only; write but
-no removal; another project). It is worded as the likely cause. With no
-such path it is one line pointing at `safesh --explain`, which prints
-the policy as it applies from the current folder, and it says what a
-nested-sandbox failure (`sandbox_apply: Operation not permitted`)
-means. A path the program reached without being given it (a test
-several processes down) is not named.
+So the program's own words are the only sign of a refusal, and the note
+follows a failed guarded program only when those words are there to
+read: safesh marks the end of the program's standard output and error
+where they are regular files (Claude Code's are), and after a failure
+looks for "Operation not permitted" in what was added. Without it there
+is no note: a pipeline that closed early (status 141), a failed test and
+a missing pattern were all blamed on the guard before (27 December, the
+trial). The note names each path among the program's arguments that its
+guard denies, with the reason (read-only; write but no removal; another
+project), as the likely cause. With no such path it is one line pointing
+at `safesh --explain`, which prints the policy as it applies from the
+current folder, and it says what a nested-sandbox failure
+(`sandbox_apply: Operation not permitted`) means. A path the program
+reached without being given it (a test several processes down) is not
+named. Where the output went into a pipe (`2>&1 | tail`) or to
+`/dev/null`, there is nothing to read back and no note; the program's
+own message is all the agent gets.
+
+## What a line leaves running
+
+Where bash forks (a background job, `<(…)`, `>(…)`), the library starts a
+goroutine inside safesh, and a process that exits takes its goroutines
+with it. Until 27 December safesh exited when the line ended, and all
+that such a goroutine still had to do was lost without a word: `> >(…)`
+printed nothing or left its file empty, `{ make; touch done; } &` never
+touched, `touch x &` often never started, and EXIT-trap jobs, function
+jobs and pipeline jobs went the same way.
+
+A command line now runs in a second safesh (`--line=FD`, over a socket
+only the two share). It gives the status when the line ends, and stays
+until everything left running has finished; the first process, the one
+the harness waits for, exits with that status at once. So:
+
+- The status waits for `>(…)`, so its output is complete when the line
+  returns, for at most 10 s (one fed by a job that runs on never ends).
+  It does not wait for background jobs or `<(…)` beyond 100 ms.
+- `server &` returns at once and the server runs on, as in bash. A job of
+  shell code (`while …; done &`) runs on too.
+- Where every `&` statement of the line points both its streams away and
+  the line has no substitution, `eval`, `source`, `trap` or `exec`, the
+  second process lets go of the standard streams, so a harness that reads
+  them to the end is not held by the server. Otherwise it holds them, as
+  an unredirected job does in bash. A line that mixes redirected and
+  unredirected jobs holds them until the last job ends, where bash would
+  let go sooner.
+- Killing the first process before the line has ended stops the line. A
+  signal to it is passed on.
+- `echo` and `printf` into a pipe nothing reads any more end their
+  subshell with 141, as SIGPIPE does; without it
+  `while :; do echo y; done | head -1` never ended.
+- A pipe of a substitution that is moved or replaced while it is being
+  opened cannot be waited for. safesh says so, ends with status 1 and
+  stops waiting for anything left running.
+- The log has a `left-running` line, with the second process's ID, when
+  a status is given with work still going, and a `finished` line, with
+  the programs started in all, when that process ends. One that was
+  killed leaves no `finished` line.
+- Work left running is judged by the policy in force at each step, not
+  the one the line started with; see "Grants".
+- `coproc` is refused before anything runs (status 2): the library has
+  none, and used to run the rest of the line without it.
+
+`$!` is a process ID where the job is one program, or a pipeline ending
+in one (`server >log 2>&1 &`, `a | tee f &`, `nohup server &`): safesh
+starts that program itself, and `kill`, `wait`, `ps` and a later command
+line take the number as in bash. A job of shell code (a loop, a `{ }` or
+`( )` group, `a && b &`, a function) has no process of its own, and its
+`$!` is a job name (`g1`), which `kill` and `wait` take within that
+line. So is `$!` inside `eval`, `source` or a trap string, where safesh
+did not rewrite it. `kill` with process IDs is `/bin/kill`; with job
+names or `%1` it is the builtin; with both, each gets its own.
+
+A signal goes to processes named one by one, or to a group this command
+line started. `kill -1` in any spelling (every process of the account),
+`kill 0` (the group safesh is in, which the harness may share) and a
+negative number that is not the `$!` of a job of this line are refused,
+for the builtin, `/bin/kill`, and `kill` behind `env`, `nohup`,
+`timeout` and the like. A job that makes a group of its own can be
+signalled with `kill -- -$!` in the line that started it. This judges the
+words of `kill` only: `pkill`, `killall`, `xargs kill`, another shell
+(`zsh -c`) and a program that sends signals itself are not judged, and
+the kernel profile does not restrict signals. A `kill` function defined
+in sourced or `eval`'d code is not seen, so a kill that names process IDs
+goes to `/bin/kill` and not to it.
 
 ## Log
 
 JSON lines in the policy's `log` file (`~/Library/Logs/safesh/safesh.jsonl`),
 which must lie outside every writable folder. One `run` line per command
 (folder, command, exit status, milliseconds, programs started, harness),
-plus `refused` (path, reason, arguments), `unguarded` (arguments, the
+written when the status is given, so it counts only what had started by
+then; `left-running` and `finished` for work that went on after it; plus
+`refused` (path, reason, arguments), `unguarded` (arguments, the
 program file, reason), `passthrough` (command, reason), `inherited` (the
 shell was itself inside a sandbox and applied no guard of its own, once
 a run), `grant` and `check` (what `--check` found, which the launcher
@@ -459,11 +622,15 @@ daemon outside every sandbox, which is the 24 December class one hop
 removed, and the earlier trial steps made it worse by listing
 `[cv, -d, gate]` as an unguarded command. That entry is gone.
 
-How it works (merged to cv's local `master` on 27 December 2026, the
-mark on cv's branch `worker/guard-mark`; not released):
+How it works (cv v0.37.0):
 
+- safesh also sets `CV_GUARDED=1` for every program it guards, which cv
+  honours. It is a second layer for a guard whose mark is wrong. It can
+  only add the mark: a command can unset it, and then the kernel's answer
+  below still marks the job. A program safesh lets out of the guard does
+  not get it, and neither does one inside a sandbox safesh did not make.
 - `cv -d` asks the kernel whether it is inside safesh's guard, and not
-  some other sandbox. No variable is consulted, and macOS applies no
+  some other sandbox. No variable can say it is not, and macOS applies no
   second sandbox inside a first, so a guarded command cannot get another
   answer. cv tries to create two files in `/private/var/db`, a folder
   only root can write, so nothing is created. Every safesh profile ends
@@ -489,7 +656,8 @@ mark on cv's branch `worker/guard-mark`; not released):
   whenever it finds itself in an unmarked sandbox; if the shell does not
   name the mark, cv guards the job anyway and says why. `safesh --check`
   asks the kernel from inside its own profile at every session start and
-  warns if the two answers are not the pair above.
+  fails if the two answers are not the pair above, so the launcher starts
+  no session whose jobs would run unguarded.
 - The mark only ever goes toward guarded. `cv -resume` from inside a
   sandbox carries the requester's state as the submission does, and a
   job resumed by a guarded requester is marked guarded from then on,
@@ -561,12 +729,14 @@ What it does not do:
 - Jobs submitted from outside any sandbox are not guarded: that is
   cv's own target T79.
 
-## Installing it for each harness (nothing here is done)
+## Installing it for each harness
+
+Only the T3 → Claude route is in use (the trial).
 
 | Harness | Route | Verified |
 |---|---|---|
 | Claude Code | `CLAUDE_CODE_SHELL_PREFIX=/path/safesh-prefix` in the process environment or the `env` block of settings. Claude runs `prefix '<its wrapper>'`; the wrapper sources a shell snapshot, runs `eval '<agent command>'` and writes the working folder to a file. safesh interprets that wrapper as is. | Yes, by a throwaway `claude -p` through the launcher. Hooks and MCP server commands also go through the prefix; see the pass-through list. The binary's strings say Claude vouches for a prefix only when it is an absolute path outside what the session can write. |
-| T3 → Claude | A provider instance whose `binaryPath` is the launcher `cmd/safesh/claude-safesh`, which checks the policy, exports the variable and runs `claude`. One worker can be trialled without touching Claude's settings. Steps below. | The launcher is tested by hand with a throwaway `claude -p` on haiku (below). Not registered in T3: whether T3 starts a shell script as `binaryPath` is the first thing the trial shows. |
+| T3 → Claude | A provider instance whose `binaryPath` is the launcher `cmd/safesh/claude-safesh`, which checks the policy, exports the variable and runs `claude`. One worker can be trialled without touching Claude's settings. Steps below. | Registered as `claudeSafesh`; T3 starts the shell script as `binaryPath`, and a worker runs under it. |
 | Codex | Codex runs the user's login shell by absolute path; no config key changes that. Its `exec_command` tool takes a `shell` argument the model may set, which is asking the model, not enforcing. Use Codex's own seatbelt mode (`sandbox_mode = "workspace-write"` with writable roots generated from the same policy file). | Read from the 0.179.0 binary only. Nothing run. |
 | Cursor | Unknown. `cursor-agent` is a Node program; how it picks a shell is not established. | No. |
 | PATH entry named `bash` | Catches `bash -c` and `bash script` inside any command, in every harness, but not the harness's own first shell, which is started by absolute path. Worth having only as a second layer. | By reasoning; the prefix test shows the absolute path. |
@@ -593,15 +763,18 @@ Claude's wrapper now starts one program of its own before each command
 (an `rm` shim it puts on PATH), so each agent command costs one more
 guarded start, about 8 ms.
 
-## Enabling the one-worker trial (nothing here is done)
+## The one-worker trial
 
-The security review's third round (27 December 2026) passed safesh for
+Live since 27 December 2026: the provider instance `claudeSafesh`, the
+binary and launcher in `~/.config/safesh`, `~/.config/writ/folders.yaml`,
+`~/.config/safesh/policy.yaml` (nothing let out of the guard) and the
+deny rules of step 5. The security review's third round passed safesh for
 this trial with four conditions; they and what is still open are in
-"Review round 3" below. These steps are for whoever switches it on.
+"Review round 3" below. The steps are how it was set up, and how to set
+it up again or move it to a later release.
 
 1. Place the three files in a folder no command can write, from the
-   doit release that carries safesh (the first after v0.9.0; set `V` to
-   its tag). The macOS archive of a release holds `doit`, `safesh` and
+   doit release, v0.10.0 or later (set `V` to its tag). The macOS archive of a release holds `doit`, `safesh` and
    the launcher `claude-safesh`:
 
    ```sh
@@ -615,10 +788,10 @@ this trial with four conditions; they and what is still open are in
    ```
 
    The archive is unpacked straight into that folder, so the binary is
-   never in a folder a guarded command can write. For the same reason do
-   not copy it from Homebrew: `brew install marcelocantos/tap/doit` keeps
-   a copy in the keg (`$(brew --prefix doit)/libexec`, not on `PATH`),
-   and `/opt/homebrew` is a folder the default list lets commands write.
+   never in a folder a guarded command can write. The Homebrew formula
+   does not carry safesh, for the same reason: `/opt/homebrew` is a folder
+   the default list lets commands write. (The formula published for
+   v0.10.0 still has a copy in its keg; do not install from it.)
    `safesh --check` warns when the binary it runs from is in such a
    folder.
 
@@ -656,8 +829,8 @@ this trial with four conditions; they and what is still open are in
    gate's own recipes meet these entries when cvd runs them. Each entry
    is a door for that one command; see the limits.
 
-3. Install the cv that guards submitted jobs (the first release after
-   v0.36.0, which does not have it) and restart cvd, so that it finds the
+3. Install the cv that guards submitted jobs (v0.37.0 or later) and
+   restart cvd, so that it finds the
    guard shell at `~/.config/safesh/safesh`. Check with a throwaway job
    from the trial worker: `cv -d -- true` must print `is guarded`.
    Every `cv` on the worker's `PATH` must be the new one (today both
@@ -667,7 +840,8 @@ this trial with four conditions; they and what is still open are in
    runs the job outside the guard, so do not start the trial without it.
 
 4. Check it: `~/.config/safesh/safesh --check` must print `ok` (notes
-   are fine; any `warning:` line is to be fixed first), and
+   are fine; any `warning:` line is to be fixed first, and a `fault:`
+   line stops the launcher), and
    `~/.config/safesh/safesh --explain` shows the policy from a folder.
 
 5. Keep Claude's own file tools off the owner's files and the grants.
@@ -693,9 +867,9 @@ this trial with four conditions; they and what is still open are in
    }
    ```
 
-   The launcher runs `safesh --check` at each start, prints any warning
-   on its standard error and starts the session anyway; a policy safesh
-   refuses stops it.
+   The launcher runs `safesh --check` at each start and prints any
+   warning on its standard error before starting the session; a fault, or
+   a policy safesh refuses, stops it (exit 126, with the reason).
 
 7. Start one worker on that instance. Tell it in its brief:
    - commands run under safesh, and a refusal is final;
@@ -720,15 +894,24 @@ this trial with four conditions; they and what is still open are in
    - do not replace `~/.local/bin/cv`, by a build, an install target or
      a copy: an older cv there stops this worker's jobs, and the guard
      does not protect the file;
-   - do not end a command line with `&` (the job is lost when the
-     command line ends); use the harness's own background mode.
+   - `$!` is a process ID only where the job is one program; for a loop
+     or a group it is a job name that no later command line knows (see
+     "What a line leaves running");
+   - a failed program whose output went into a pipe (`2>&1 | tail`) or
+     to `/dev/null` gets no note about the write guard: "Operation not
+     permitted" is then the only sign of it;
+   - a grant that runs out or is revoked stops a line that holds a file
+     open there, but does not reach a program already running that opened
+     the path itself; stop it;
+   - signal processes by ID or `%1`: `kill 0`, `kill -1` and a process
+     group you did not start are refused.
 
 8. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused`, `unguarded`,
    `inherited` and `grant` lines, and exit statuses that differ from
    what the worker expected.
 
-A launcher that cannot find safesh, or whose files safesh refuses, does
-not start Claude and says why (exit 126).
+A launcher that cannot find safesh, whose files safesh refuses, or whose
+`--check` reports a fault, does not start Claude and says why (exit 126).
 
 ### Rollback
 
@@ -782,13 +965,13 @@ Fixed on the way: `>|` (Claude's wrapper uses it), zsh `${=var}`
 (translated to `$var`; 4 in the sample), and `printf` with a precision,
 which the interpreter's builtin rejects (handed to `/usr/bin/printf`).
 
-A gap found during the review work, not pinned by a test and not
-fixed: a job put in the background at the very end of a command line
-(`server &` with nothing after it) is lost. The interpreter runs it in
-its own process, and that process ends with the command line, before the
-program has started or with the subshell still in it. Bash leaves such a
-job running. With something after it (`server & sleep 2; curl …`) it
-runs. Seen 8 times of 8 with the real binary.
+What a line leaves running is compared through the real binary instead
+(`line_test.go`; see "What a line leaves running").
+
+Gaps seen on 27 December and since fixed: `$!` expanded to the library's
+own job name (`g1`), not a process ID, and the builtin `kill` took only
+such names (see "What a line leaves running"). `coproc` is still
+refused.
 
 Known gaps, pinned by `TestKnownGapsStillDiffer`: `PIPESTATUS`, file
 descriptors above 2, and the read-write redirect `<>` (the interpreter
@@ -903,6 +1086,8 @@ project, nothing in the projects folder is lost at all.
   path can change between that and the program's use of it. The kernel
   guard judges at the moment of use. The interpreter's own writes have
   no such gap (rule 1).
+- The end of a grant, or any change to the owner's files, does not reach
+  a program already running: its kernel profile is fixed until it exits.
 - A cv job is guarded only when the `cv` client marks it, and cv's own
   registry and binary are writable under the guard; see "cv jobs".
 - Work handed to a process that is already running leaves the guard,
@@ -928,10 +1113,13 @@ project, nothing in the projects folder is lost at all.
   command or pass-through is in the log. Work handed to a running
   daemon, a job sent to cvd by a client that leaves out the mark, and a
   rewritten settings file or `~/.local/bin` program are not.
+- Every command line costs a second safesh process: about 7 ms more
+  (`safesh -c :` went from 10 to 17 ms, median of 60, 27 December).
 - macOS only. `sandbox-exec` is deprecated by Apple but is what Chromium,
   SwiftPM, Codex and Jevons use. On other systems the package builds and
   the interpreter's checks run; there is no kernel guard, and the tests
-  there have not been run for this change (CI is Linux).
+  the guard there is never applied; CI (Linux) runs the tests that need
+  no seatbelt.
 
 ## Tests
 
@@ -958,7 +1146,24 @@ project, nothing in the projects folder is lost at all.
 - `cmd/safesh/e2e_test.go`: the real binary, as a test build whose
   folder list opens one canary folder, started by the name
   `safesh-prefix` and through the launcher script: nested shells, the
-  forged grant, the refusal in a subshell, the launcher's warnings.
+  forged grant, the refusal in a subshell, the launcher's warnings. Like
+  `guard_test.go` it skips inside a sandbox, so a run from under safesh
+  does not cover it.
+- `cmd/safesh/line_test.go`: the real binary: what a line leaves running
+  is finished, a substitution's output is there when the line returns,
+  servers do not hold the line, loops into closed pipes end, and killing
+  the first process stops the line. Skips inside a sandbox.
+- `cmd/safesh/outlive_test.go`: the real binary: loops from an earlier
+  line are refused once their grant runs out or is revoked, or the policy
+  stops loading; a late refusal is said by the session's next line; work
+  left running is logged; `$!`, `kill` and `wait` with process IDs. All
+  failed on `13f0ec8`. From the confirming review, failing on `d9d5ff6`:
+  what the interpreter writes by itself and what a shell a command
+  started writes to a file it was given are stopped too; a command cannot
+  aim a late notice at another session; a vanished folder list refuses
+  and a save that is not atomic does not; `kill` of a foreign group is
+  refused. `internal/safesh/clock_test.go` judges `kill -1` and the rest
+  with a starter that starts nothing. Skips inside a sandbox.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 

@@ -10,7 +10,9 @@
 //	safesh                              read the script from standard input
 //	safesh --prefix 'command'           the form of CLAUDE_CODE_SHELL_PREFIX
 //	safesh --explain                    what the policy allows from here
-//	safesh --check                      read the owner's files and report faults
+//	safesh --check                      read the owner's files and report faults:
+//	                                    status 0 ok, 1 warnings, 3 the guard
+//	                                    cannot be relied on
 //	safesh --default-folders            print the built-in folder list
 //	safesh --default-policy             print the built-in policy file
 //	safesh --grant --path P --minutes N --reason R --by WHO [--remove]
@@ -19,6 +21,9 @@
 //	safesh --revoke --path P            take a grant back
 //	safesh --may-write PATH...          would the policy let a command write here?
 //	safesh --guard-mark                 print the file that marks the guard for cv
+//
+// Each command line runs in a second safesh, so that what it leaves
+// running is finished after the status is given (line.go).
 package main
 
 import (
@@ -71,13 +76,44 @@ var markAnswers = func(profile, self string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// insideGuard and ownAnswers ask the kernel about this process. A test
+// replaces them.
+var (
+	insideGuard = safesh.InsideGuard
+	ownAnswers  = safesh.GuardAnswers
+)
+
+// checkFaultStatus is the status of a --check that found the guard
+// cannot be relied on. The launcher starts no session on it.
+const checkFaultStatus = 3
+
+// guardMarked reports whether the two answers are the ones cv takes for
+// safesh's guard.
+func guardMarked(answers string) bool {
+	return answers == "EPERM EACCES" || answers == "EPERM created"
+}
+
+// inheritedFault says what is wrong when this process is already inside
+// a sandbox, or "" when that sandbox is safesh's own guard. Inside any
+// other, programs get that sandbox and no guard of safesh's, and the
+// mark cannot be checked.
+func inheritedFault() string {
+	probe, mark := ownAnswers()
+	if guardMarked(probe + " " + mark) {
+		return ""
+	}
+	return fmt.Sprintf("this check ran inside a sandbox that is not safesh's guard (creating %s and %s answered %q, not \"EPERM EACCES\"), "+
+		"so programs would get that sandbox and no guard of safesh's own, and the mark cv looks for cannot be checked. Start the session outside it",
+		safesh.GuardProbe, safesh.GuardMark, probe+" "+mark)
+}
+
 // markFault says what is wrong with the guard's mark, or "" when a
 // program inside the guard gets the two answers cv takes for safesh's.
 // With any other answer cv would hand a job submitted from under safesh
 // to its daemon unmarked, and the job would run outside the guard.
 func markFault(policy *safesh.Policy, self string) string {
 	got, err := markAnswers(policy.Profile(nil), self)
-	if err == nil && (got == "EPERM EACCES" || got == "EPERM created") {
+	if err == nil && guardMarked(got) {
 		return ""
 	}
 	if err != nil {
@@ -88,10 +124,20 @@ func markFault(policy *safesh.Policy, self string) string {
 		safesh.GuardProbe, safesh.GuardMark, got)
 }
 
-func main() { os.Exit(run(os.Args)) }
+func main() {
+	detach = true
+	os.Exit(run(os.Args))
+}
 
 func run(argv []string) int {
 	args := argv[1:]
+	// Set by safesh itself on the process that runs a line; see line.go.
+	var line *os.File
+	if len(args) > 0 {
+		if f, ok := joinLine(args[0]); ok {
+			line, args = f, args[1:]
+		}
+	}
 	// Set by safesh itself when a command starts a shell; see NestedFlag.
 	// A nested shell says its refusals to the shell that started it,
 	// on the channel that shell gave it, so that no command line can
@@ -100,6 +146,12 @@ func run(argv []string) int {
 	if len(args) > 0 {
 		if nested, report = safesh.NestedChannel(args[0]); nested {
 			args = args[1:]
+		}
+	}
+	var from safesh.Handover
+	if nested && len(args) > 0 {
+		if h, ok := safesh.ReadHandover(args[0]); ok {
+			from, args = h, args[1:]
 		}
 	}
 	refused := func(message string) int {
@@ -137,7 +189,13 @@ func run(argv []string) int {
 		files = safesh.Files{Folders: filepath.Join(filesRoot, "folders.yaml"), Policy: filepath.Join(filesRoot, "policy.yaml"),
 			Grants: filepath.Join(filesRoot, "grants")}
 	}
-	policy, err := safesh.Load(files, home, time.Now())
+	var watch *safesh.Watch
+	var policy *safesh.Policy
+	if nested {
+		watch, policy, err = safesh.NewNestedWatch(files, home, time.Now, from.Files)
+	} else {
+		watch, policy, err = safesh.NewWatch(files, home, time.Now)
+	}
 	if err != nil {
 		// No policy, no shell: a weaker one is never put in its place.
 		return refused(fmt.Sprintf("safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
@@ -154,17 +212,19 @@ func run(argv []string) int {
 	self, _ := os.Executable()
 	self = safesh.RealPath(self)
 	o := safesh.Options{
-		Policy: policy,
-		Dir:    dir, Env: os.Environ(),
+		Policy: policy, Watch: watch,
+		Dir: dir, Env: os.Environ(),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Self:      self,
-		Inherited: safesh.InsideGuard(),
+		Inherited: insideGuard(),
 		Log:       &safesh.Log{Path: policy.LogPath},
 		Report:    reportWriter(report),
+		From:      from,
 	}
 
 	var src string
 	haveSrc := false
+	prefixed := false
 	if !nested && filepath.Base(argv[0]) == safesh.PrefixName {
 		args = append([]string{"--prefix"}, args...)
 	}
@@ -223,6 +283,7 @@ func run(argv []string) int {
 				return 2
 			}
 			src, haveSrc, args = args[1], true, nil
+			prefixed = true
 			// A harness command the owner listed, whole. Never for a
 			// shell a command started: see safesh.NestedFlag.
 			if rule := policy.PassThroughFor(src); rule != nil && !nested {
@@ -272,6 +333,10 @@ func run(argv []string) int {
 		}
 	}
 script:
+	// Run in a second process, before anything is read from standard input.
+	if detach && line == nil {
+		return startLine(argv, self, report)
+	}
 	if !haveSrc {
 		var data []byte
 		if len(args) > 0 {
@@ -287,8 +352,18 @@ script:
 		src = strings.TrimPrefix(string(data), "\ufeff")
 	}
 
+	// Refusals that came after earlier lines returned are told to an
+	// agent's command line, not to a hook or an MCP server, which the
+	// harness starts through the prefix too and whose words the agent
+	// never reads; nor to a shell a command started, whose standard
+	// error that command may throw away.
+	o.TellLate = !nested && (!prefixed || safesh.Wrapped(src))
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	if line != nil {
+		o.LineDone = lineDone(line, func() { os.Exit(137) })
+	}
 	return runShell(ctx, src, o)
 }
 
@@ -320,16 +395,14 @@ func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) 
 	fmt.Printf("policy:       %s\nlog:          %s\nsafesh:       %s\n", policy.Source, policy.LogPath, self)
 	fmt.Printf("pass-through: %d command(s)\nunguarded:    %d program rule(s), %d project command(s)\n",
 		len(policy.PassThrough), len(policy.Unguarded), len(policy.Commands))
-	if inherited {
-		fmt.Println("note: this check ran inside a sandbox; programs would inherit that one and get no guard of safesh's own")
-	}
 	report := policy.Check(self, os.Getenv("PATH"))
-	// Inside another sandbox no guard of safesh's own is applied, so
-	// there is no mark to check: the note above says so.
+	// A fault is not the owner's to weigh: with it the guard is not
+	// what a session would take it for.
+	var fault string
 	if !inherited {
-		if fault := markFault(policy, self); fault != "" {
-			report.Warnings = append(report.Warnings, fault)
-		}
+		fault = markFault(policy, self)
+	} else if fault = inheritedFault(); fault == "" {
+		report.Notes = append(report.Notes, "this check ran inside safesh's guard: programs inherit it, and it carries the mark cv looks for")
 	}
 	for _, n := range report.Notes {
 		fmt.Println("note:", n)
@@ -337,12 +410,17 @@ func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) 
 	for _, w := range report.Warnings {
 		fmt.Println("warning:", w)
 	}
-	status, verdict := 0, "ok"
+	status, verdict, found := 0, "ok", report.Warnings
 	if len(report.Warnings) > 0 {
 		status, verdict = 1, fmt.Sprintf("%d warning(s)", len(report.Warnings))
 	}
+	if fault != "" {
+		fmt.Println("fault:", fault)
+		status, verdict = checkFaultStatus, "FAULT, "+verdict
+		found = append([]string{fault}, found...)
+	}
 	log.Append(safesh.Event{Kind: "check", Path: self, Exit: &status,
-		Why: policy.Source + "; " + verdict + ": " + strings.Join(append(report.Warnings, report.Notes...), " | ")})
+		Why: policy.Source + "; " + verdict + ": " + strings.Join(append(found, report.Notes...), " | ")})
 	if status == 0 {
 		fmt.Println("ok")
 	}
@@ -400,6 +478,10 @@ func grant(revoke bool, args []string, files safesh.Files, home string, policy *
 			fmt.Fprintln(os.Stderr, "safesh: no grant in force for", *path)
 			return 1
 		}
+		fmt.Println("New programs and new redirections are refused from now, and a command line that holds a file open there\n" +
+			"is stopped, with the programs safesh started directly; one started inside a nested shell may outlive\n" +
+			"the stop. A program already running keeps the kernel profile\n" +
+			"it started with until it exits (sandbox-exec cannot change it): stop it if it must not write.")
 		return 0
 	}
 	if *reason == "" || *by == "" || *minutes <= 0 {

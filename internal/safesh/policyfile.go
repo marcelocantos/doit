@@ -129,10 +129,19 @@ func AccountHome() (string, error) {
 // A grant is the other way round: it only ever widens, so a grant with a
 // fault is left out and listed in GrantFaults.
 func Load(files Files, home string, now time.Time) (*Policy, error) {
+	return load(files, home, now, nil)
+}
+
+// load is Load where the files named in had have been there before, so
+// that one which is gone is a fault too.
+func load(files Files, home string, now time.Time, had map[string]bool) (*Policy, error) {
 	var sources []string
 	read := func(path string, builtin []byte) ([]byte, error) {
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
+			if had[path] {
+				return nil, fmt.Errorf("%s: it was there and is gone: %w", path, err)
+			}
 			sources = append(sources, "the built-in default (no "+path+")")
 			return builtin, nil
 		}
@@ -325,7 +334,8 @@ func (p *Policy) loadGrants(files Files, home string, now time.Time) {
 		return
 	}
 	// The owner's own files are never opened by a grant.
-	closed := []string{realPath(filepath.Dir(files.Policy)), realPath(filepath.Dir(files.Folders)), realPath(p.LogPath)}
+	closed := []string{realPath(filepath.Dir(files.Policy)), realPath(filepath.Dir(files.Folders)), realPath(p.LogPath),
+		realPath(filepath.Join(filepath.Dir(p.LogPath), lateFolder))}
 	var granted []Grant
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {

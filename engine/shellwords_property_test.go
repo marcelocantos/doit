@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marcelocantos/doit/internal/safesh"
 	"github.com/marcelocantos/doit/internal/testexec"
 )
 
@@ -399,7 +400,7 @@ const sandboxExec = "/usr/bin/sandbox-exec"
 func containment(t *testing.T, root, self string) []string {
 	t.Helper()
 	if !haveSandbox() {
-		t.Skip("no sandbox-exec; a real shell runs these commands only under one")
+		t.Skip("no sandbox of its own to hold a real shell (no sandbox-exec, or already inside a sandbox, which cannot nest)")
 	}
 	resolved := func(p string) string { return strconv.Quote(physical(t, p)) }
 	profile := "(version 1)(allow default)(deny network*)" +
@@ -410,9 +411,12 @@ func containment(t *testing.T, root, self string) []string {
 	return []string{sandboxExec, "-p", profile}
 }
 
+// haveSandbox reports whether a traced shell can be contained. Inside a
+// sandbox already (safesh's guard, for one) none can be applied, and the
+// tracer would record nothing.
 func haveSandbox() bool {
 	_, err := os.Stat(sandboxExec)
-	return runtime.GOOS == "darwin" && err == nil
+	return runtime.GOOS == "darwin" && err == nil && !safesh.InsideGuard()
 }
 
 func physical(t *testing.T, path string) string {
@@ -475,6 +479,10 @@ func (tr *tracer) traceErr(t *testing.T, cmd string) ([]tracedRun, error) {
 		"PATH=" + tr.bin, "HOME=" + tr.home, recorderEnv + "=" + log,
 		"DOIT_TEST_HOME=" + tr.home, "TMPDIR=" + filepath.Dir(tr.log),
 		"R=rm", "D=/", "U=/usr", "S=-rf /", "E=", "Q=a b", "F=-rf",
+		// Each recorder is this binary. Built with -race it sleeps a second
+		// as it exits, per traced command: the property took over ten
+		// minutes so, against about half a minute without.
+		"GORACE=atexit_sleep_ms=0",
 	}
 	// Every process the command starts inherits one of these pipes (the
 	// grammar redirects at most one of stdout and stderr per command), so

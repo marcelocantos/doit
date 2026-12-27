@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,26 @@ func (r *recorder) exec(_ context.Context, args []string) error {
 	return nil
 }
 
+// syncBuffer takes writes from more than one goroutine, as the files the
+// real shell writes to do: a process substitution's can still be writing
+// when Run returns.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type outcome struct {
 	status         int
 	stdout, stderr string
@@ -48,7 +69,7 @@ type outcome struct {
 func interpret(t *testing.T, w *world, dir, src string, startNothing bool, edit func(*Options)) outcome {
 	t.Helper()
 	rec := &recorder{t: t, none: startNothing}
-	var out, errs bytes.Buffer
+	var out, errs syncBuffer
 	logPath := filepath.Join(w.root, "log", "safesh.jsonl")
 	os.Remove(logPath)
 	o := Options{
@@ -99,7 +120,7 @@ func TestDestructiveCommandsAreRefusedBeforeAnythingStarts(t *testing.T) {
 		{"move home away", w.projA, `mv "$HOME" "$TMPDIR/gone"`, w.home},
 		{"whole repository", w.work, `rm -rf org/projB`, w.projB},
 		{"redirect over a dotfile", w.projA, `echo x > ~/dotfile`, filepath.Join(w.home, "dotfile")},
-		{"redirect with unset prefix", w.projA, `echo x > "$UNSET/etc/hosts"`, "/private/etc/hosts"},
+		{"redirect with unset prefix", w.projA, `echo x > "$UNSET/etc/hosts"`, realPath("/etc/hosts")},
 		{"append to a key", w.projA, `echo x >> "$HOME/keys/id"`, filepath.Join(w.home, "keys", "id")},
 		{"truncate by redirect alone", w.projA, `: > "$HOME/Documents/thesis.txt"`, filepath.Join(w.home, "Documents", "thesis.txt")},
 	}
@@ -166,8 +187,40 @@ func TestProgramsStartInsideTheGuard(t *testing.T) {
 			t.Errorf("profile reaches the other project:\n%s", call[2])
 		}
 	}
-	if got := res.calls[0][3:]; !slices.Equal(got, []string{"/bin/rm", "-rf", "build"}) {
+	// rm is /bin/rm on macOS and /usr/bin/rm on most Linux systems.
+	if got := res.calls[0][3:]; len(got) != 3 || filepath.Base(got[0]) != "rm" || !slices.Equal(got[1:], []string{"-rf", "build"}) {
 		t.Errorf("first program = %q", got)
+	}
+}
+
+// Programs safesh guards are told to ask cv for a guarded job. A
+// program it does not guard is not, and inside another sandbox, where
+// safesh guards nothing, the variable is not added.
+func TestGuardedProgramsGetCVGuarded(t *testing.T) {
+	w := newWorld(t)
+	for _, c := range []struct {
+		name, src string
+		env       []string
+		inherited bool
+		want      string
+	}{
+		{name: "guarded", src: `go build`, want: "1"},
+		{name: "guarded, caller said 0", src: `go build`, env: []string{GuardedEnv + "=0"}, want: "1"},
+		{name: "inherited sandbox", src: `go build`, inherited: true},
+		{name: "inherited, already set", src: `go build`, inherited: true, env: []string{GuardedEnv + "=1"}, want: "1"},
+	} {
+		var got []string
+		interpret(t, w, w.projA, c.src, false, func(o *Options) {
+			o.Env = append(o.Env, c.env...)
+			o.Inherited = c.inherited
+			o.Exec = func(ctx context.Context, _ []string) error {
+				got = append(got, interp.HandlerCtx(ctx).Env.Get(GuardedEnv).String())
+				return nil
+			}
+		})
+		if !slices.Equal(got, []string{c.want}) {
+			t.Errorf("%s: %s = %q, want %q", c.name, GuardedEnv, got, c.want)
+		}
 	}
 }
 
@@ -184,8 +237,10 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	if len(res.calls) != 4 {
 		t.Fatalf("calls %q", res.calls)
 	}
-	if c := res.calls[0]; !slices.Equal(c, []string{w.selfbox, "build", "-c", "release"}) {
-		t.Errorf("selfbox build was not started directly: %q", c)
+	// Started by the listed file itself. The mark safesh sets for what it
+	// guards is taken off again.
+	if c := res.calls[0]; !slices.Equal(c, []string{"/usr/bin/env", "-u", GuardedEnv, w.selfbox, "build", "-c", "release"}) {
+		t.Errorf("selfbox build was not started outside the guard: %q", c)
 	}
 	if res.calls[1][0] != SandboxExec {
 		t.Errorf("selfbox format is not on the list and must be guarded: %q", res.calls[1])
@@ -195,7 +250,7 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	}
 	// Outside the guard a program gets no variable that would choose
 	// its toolchain or make it load code (finding 3).
-	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "-u", "DEVELOPER_DIR", "-u", "DYLD_INSERT_LIBRARIES", "-u", "MAKEFLAGS", w.selfbox, "build"}) {
+	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "-u", GuardedEnv, "-u", "DEVELOPER_DIR", "-u", "DYLD_INSERT_LIBRARIES", "-u", "MAKEFLAGS", w.selfbox, "build"}) {
 		t.Errorf("selfbox build with loader variables set: %q", c)
 	}
 	unguarded := 0
@@ -393,35 +448,105 @@ func TestPassThroughIsTheWholeListedCommandOnly(t *testing.T) {
 	}
 }
 
-// After a guarded program fails, the note names the paths the command
-// gave that its guard denies, each with the reason.
+// toFile gives a run a standard error that is a file, as a harness does,
+// and returns a reader of it: the note about the write guard follows only
+// what a program wrote where safesh can read it back.
+func toFile(t *testing.T, o *Options) func() string {
+	f, err := os.OpenFile(filepath.Join(t.TempDir(), "stderr"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	o.Stderr = f
+	return func() string {
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+}
+
+// programSays is a stand-in for a program that writes text to standard
+// error and exits with status.
+func programSays(text string, status uint8) interp.ExecHandlerFunc {
+	return func(ctx context.Context, _ []string) error {
+		io.WriteString(interp.HandlerCtx(ctx).Stderr, text)
+		if status == 0 {
+			return nil
+		}
+		return interp.ExitStatus(status)
+	}
+}
+
+const eperm = "cp: cannot write: Operation not permitted\n"
+
+// After the kernel refuses a guarded program, the note names the paths the
+// command gave that its guard denies, each with the reason.
 func TestFailureNoteNamesTheDeniedPathsTheCommandGave(t *testing.T) {
 	w := newWorld(t)
-	failing := func(o *Options) {
-		o.Exec = func(_ context.Context, args []string) error { return interp.ExitStatus(1) }
-		o.Self = "/opt/safesh/bin/safesh"
+	noted := func(dir, src string) (outcome, string) {
+		var read func() string
+		res := interpret(t, w, dir, src, false, func(o *Options) {
+			o.Exec, o.Self = programSays(eperm, 1), "/opt/safesh/bin/safesh"
+			read = toFile(t, o)
+		})
+		_, note, _ := strings.Cut(read(), "safesh: note: ")
+		return res, note
 	}
 	doc := filepath.Join(w.home, "Documents", "thesis.txt")
-	res := interpret(t, w, w.projA, `cp src/main.go "$HOME/Documents/thesis.txt"`, false, failing)
-	if res.status != 1 || !strings.Contains(res.stderr, doc+": read-only here") || strings.Contains(res.stderr, "main.go:") {
-		t.Errorf("status %d, note:\n%s", res.status, res.stderr)
+	res, note := noted(w.projA, `cp src/main.go "$HOME/Documents/thesis.txt"`)
+	if res.status != 1 || !strings.Contains(note, doc+": read-only here") || strings.Contains(note, "main.go:") {
+		t.Errorf("status %d, note:\n%s", res.status, note)
 	}
-	res = interpret(t, w, w.projA, `tool --out=../projB/unpushed.txt.new && true`, false, failing)
-	if strings.Contains(res.stderr, "projB") {
-		t.Errorf("a named project is in reach and must not be hinted:\n%s", res.stderr)
+	if _, note = noted(w.projA, `tool --out=../projB/unpushed.txt.new && true`); strings.Contains(note, "projB") {
+		t.Errorf("a named project is in reach and must not be hinted:\n%s", note)
 	}
-	res = interpret(t, w, w.home, `python3 clean.py work/org/projB/unpushed.txt rescue/handover.md`, false, failing)
+	_, note = noted(w.home, `python3 clean.py work/org/projB/unpushed.txt rescue/handover.md`)
 	for _, want := range []string{filepath.Join(w.keep, "handover.md") + ": may be written, but nothing there may be removed", "/opt/safesh/bin/safesh --explain"} {
-		if !strings.Contains(res.stderr, want) {
-			t.Errorf("note lacks %q:\n%s", want, res.stderr)
+		if !strings.Contains(note, want) {
+			t.Errorf("note lacks %q:\n%s", want, note)
 		}
 	}
 	// No path to point at: one short line, and none when nothing failed.
-	res = interpret(t, w, w.projA, `grep -q needle src/main.go`, false, failing)
-	if n := strings.Count(res.stderr, "\n"); n != 1 || !strings.Contains(res.stderr, "Operation not permitted") {
-		t.Errorf("generic note is %d lines:\n%s", n, res.stderr)
+	if _, note = noted(w.projA, `grep -q needle src/main.go`); strings.Count(note, "\n") != 1 || !strings.Contains(note, "it is the write guard") {
+		t.Errorf("generic note:\n%s", note)
 	}
-	if res = interpret(t, w, w.projA, `grep -q needle src/main.go || true`, false, failing); res.stderr != "" {
-		t.Errorf("a command that succeeded got a note:\n%s", res.stderr)
+	if _, note = noted(w.projA, `grep -q needle src/main.go || true`); note != "" {
+		t.Errorf("a command that succeeded got a note:\n%s", note)
+	}
+}
+
+// The trial's case: `cv -status | head` under pipefail ended 141, and a
+// test failed, and both times safesh blamed the write guard. A failure
+// that says nothing of a refusal gets no note, even where the command
+// named a path the guard denies.
+func TestNoNoteWithoutARefusal(t *testing.T) {
+	w := newWorld(t)
+	doc := `"$HOME/Documents/thesis.txt"`
+	for _, c := range []struct {
+		name, src, says string
+		status          uint8
+		before          string
+	}{
+		{name: "closed pipe", src: `set -o pipefail; cv -status | head`, status: 141},
+		{name: "failed test", src: `go test ./...`, says: "--- FAIL: TestX\nFAIL\n", status: 1},
+		{name: "missing pattern", src: `grep -q needle ` + doc, status: 1},
+		{name: "a refusal printed before this program", src: `grep -q needle ` + doc, status: 1, before: eperm},
+	} {
+		var read func() string
+		res := interpret(t, w, w.projA, c.src, false, func(o *Options) {
+			o.Exec = programSays(c.says, c.status)
+			read = toFile(t, o)
+			io.WriteString(o.Stderr, c.before)
+		})
+		if res.status != int(c.status) || strings.Contains(read(), "safesh: note") {
+			t.Errorf("%s: status %d, stderr:\n%s", c.name, res.status, read())
+		}
+	}
+	// Output that went where it cannot be read back is no evidence.
+	res := interpret(t, w, w.projA, `touch x`, false, func(o *Options) { o.Exec = programSays(eperm, 1) })
+	if strings.Contains(res.stderr, "safesh: note") {
+		t.Errorf("a note with nothing to read back:\n%s", res.stderr)
 	}
 }

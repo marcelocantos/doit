@@ -119,8 +119,10 @@ func TestBuildPrompt(t *testing.T) {
 	}
 }
 
+// Retry is not proof of a human decision: Level 3 asks the model and
+// its answer stands.
 func TestLevel3EvaluateRetry(t *testing.T) {
-	mock := &mockPrompter{}
+	mock := &mockPrompter{response: `{"decision":"deny","reasoning":"destroys the tree"}`}
 	l3 := NewLevel3(mock)
 
 	result := l3.Evaluate(context.Background(), &Request{
@@ -128,14 +130,11 @@ func TestLevel3EvaluateRetry(t *testing.T) {
 		Retry:   true,
 	})
 
-	if mock.called {
-		t.Error("Prompt should not be called when req.Retry is true")
+	if !mock.called {
+		t.Error("Prompt was not called for a request with Retry set")
 	}
-	if result.Decision != Allow {
-		t.Errorf("decision = %v, want Allow", result.Decision)
-	}
-	if result.Level != 3 {
-		t.Errorf("level = %d, want 3", result.Level)
+	if result.Decision != Deny {
+		t.Errorf("decision = %v, want Deny", result.Decision)
 	}
 }
 
@@ -298,18 +297,16 @@ func TestLevel3EvaluateInSessionRetry(t *testing.T) {
 	mock := &mockSessionPrompter{}
 	l3 := NewLevel3(mock)
 
-	session := &SessionContext{Scope: "test"}
-
 	result := l3.EvaluateInSession(context.Background(), &Request{
 		Command: "rm -rf .",
 		Retry:   true,
-	}, session)
+	}, &SessionContext{Scope: "test"})
 
-	if mock.called {
-		t.Error("Prompt should not be called when req.Retry is true")
+	if !mock.called {
+		t.Error("Prompt was not called for a request with Retry set")
 	}
-	if result.Decision != Allow {
-		t.Errorf("decision = %v, want Allow", result.Decision)
+	if result.Decision == Allow {
+		t.Errorf("decision = %v: Retry must not allow", result.Decision)
 	}
 }
 

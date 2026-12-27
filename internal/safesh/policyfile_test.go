@@ -138,7 +138,9 @@ func TestPassThroughEnvironmentIsScrubbed(t *testing.T) {
 }
 
 const (
-	minFolders = "version: 1\ntemp: [/tmp]\n"
+	// Not /tmp: on Linux the stand-in home is under it, and a folder list
+	// that opens a folder above home is refused.
+	minFolders = "version: 1\ntemp: [/var/tmp]\n"
 	minPolicy  = "version: 1\nlog: ~/Library/Logs/safesh/safesh.jsonl\n"
 )
 
@@ -163,7 +165,7 @@ func TestFaultyOwnerFilesAreRefused(t *testing.T) {
 		{"command with a relative project", minFolders, minPolicy + "unguarded_commands: [{project: p, argv: [make], reason: x}]\n", "not an absolute path"},
 		{"pass-through that looks like the wrapper", minFolders, minPolicy + "passthrough: [{command: \"eval 'x' < /dev/null && pwd -P >| /tmp/claude-1-cwd\"}]\n", "wrapper"},
 		{"empty pass-through", minFolders, minPolicy + "passthrough: [{command: ''}]\n", "empty"},
-		{"log where commands write", minFolders, "version: 1\nlog: /tmp/safesh.jsonl\n", "rewrite the log"},
+		{"log where commands write", minFolders, "version: 1\nlog: /var/tmp/safesh.jsonl\n", "rewrite the log"},
 		{"no log", minFolders, "version: 1\n", "log"},
 	}
 	for _, c := range cases {

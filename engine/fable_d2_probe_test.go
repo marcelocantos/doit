@@ -250,7 +250,8 @@ func TestFableD2LearnedAndResidueStay(t *testing.T) {
 	for _, row := range []struct{ payload, bareDecision, bareRule, wrappedDecision, wrappedRule string }{
 		// A suffix of these is the permanent deny, so judging every suffix
 		// refuses them. The bare command is still an escalate (T75).
-		{"busybox rm -rf /", "escalate", "", "deny", "deny-rm-catastrophic"},
+		// busybox is read as the wrapper it is, so it is denied bare too.
+		{"busybox rm -rf /", "deny", "deny-rm-catastrophic", "deny", "deny-rm-catastrophic"},
 		{"arch -arm64 rm -rf /", "escalate", "", "deny", "deny-rm-catastrophic"},
 		{"xcrun rm -rf /", "escalate", "", "deny", "deny-rm-catastrophic"},
 		{"chroot / rm -rf usr", "escalate", "", "allow", "script-hash-approved"},

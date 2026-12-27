@@ -414,8 +414,29 @@ func resolvesToRm(name, cwd string) bool {
 		}
 		path = filepath.Join(dirs[0], path)
 	}
+	// Every name on the way counts, not only the last: where rm is itself
+	// a link to a multicall program (Ubuntu's uutils, BusyBox), the end of
+	// the chain no longer says rm. 40 links is the kernel's own limit.
+	for range 40 {
+		target, err := os.Readlink(path)
+		if err != nil {
+			break
+		}
+		if !filepath.IsAbs(target) {
+			// The kernel reads it from the folder the link really is in.
+			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+			if err != nil {
+				break
+			}
+			target = filepath.Join(dir, target)
+		}
+		if commandBase(target) == "rm" {
+			return true
+		}
+		path = target
+	}
 	real, err := filepath.EvalSymlinks(path)
-	return err == nil && filepath.Base(real) == "rm"
+	return err == nil && commandBase(real) == "rm"
 }
 
 // isRecursiveLongOption reports whether arg selects GNU rm's recursive

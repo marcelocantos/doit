@@ -89,18 +89,38 @@ var realExecution = map[string]string{
 	// safesh's real binary: a test build whose owner files are fixed to
 	// the test's temporary folder and whose folder list opens one canary
 	// folder there, so nothing it starts can write anywhere else.
-	"cmd/safesh/e2e_test.go:newRig":                                         "go build of the test binary into the temporary folder",
-	"cmd/safesh/e2e_test.go:runPrefix":                                      "the test build, whose policy opens only the canary folder",
-	"cmd/safesh/e2e_test.go:TestTheRealBinaryUnderTheLauncherName":          "shells, touch, ls, ln and xargs through the test build, in the canary folder",
-	"cmd/safesh/e2e_test.go:TestARefusalInANestedShellIsTheCommandLinesOwn": "shells and rm through the test build, at a kept file in the canary folder",
-	"cmd/safesh/e2e_test.go:TestLauncherPrintsCheckWarnings":                "the launcher script with a stand-in for claude that prints one line",
-	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":                "a fixed table of scripts over harmless programs, under bash and inside the guard",
-	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":                 "builtins only; guardedOnly with no program allowed",
+	"cmd/safesh/main_test.go:TestLauncherStartsNothingOnAFault":                    "the launcher script, with stand-ins for safesh and claude that print one line",
+	"cmd/safesh/e2e_test.go:newRig":                                                "go build of the test binary into the temporary folder",
+	"cmd/safesh/e2e_test.go:runPrefix":                                             "the test build, whose policy opens only the canary folder",
+	"cmd/safesh/e2e_test.go:TestTheRealBinaryUnderTheLauncherName":                 "shells, touch, ls, ln and xargs through the test build, in the canary folder",
+	"cmd/safesh/e2e_test.go:TestARefusalInANestedShellIsTheCommandLinesOwn":        "shells and rm through the test build, at a kept file in the canary folder",
+	"cmd/safesh/e2e_test.go:TestLauncherPrintsCheckWarnings":                       "the launcher script with a stand-in for claude that prints one line",
+	"cmd/safesh/line_test.go:runToFile":                                            "the test build, output to a file in the canary folder",
+	"cmd/safesh/line_test.go:TestASubstitutionsOutputIsCompleteWhenTheLineReturns": "sleep, tee and sed through the test build, in the canary folder",
+	"cmd/safesh/line_test.go:TestWhatALineLeavesRunningIsFinished":                 "touch, sleep, cat, tee, tail and head through the test build, in the canary folder",
+	"cmd/safesh/line_test.go:TestALoopIntoAClosedPipeEnds":                         "head through the test build, in the canary folder",
+	"cmd/safesh/line_test.go:TestTheSecondProcessIsTheFirstsOwn":                   "touch and sleep through the test build; the refused write is aimed inside the test's temporary folder",
+	"cmd/safesh/outlive_test.go:startLoops":                                        "loops of shells, touch, date, cat, perl and sleep through the test build, writing only into temporary folders the test made and granted",
+	"cmd/safesh/outlive_test.go:TestARunningJobLosesAGrantThatRunsOut":             "go build of the test binary, then startLoops",
+	"cmd/safesh/outlive_test.go:TestARunningJobLosesAGrantThatIsRevoked":           "go build of the test binary, startLoops, and its --revoke on the test's own grant files",
+	"cmd/safesh/outlive_test.go:TestAPolicyThatStopsLoadingRefusesTheRest":         "a sleep loop through the test build, in the canary folder",
+	"cmd/safesh/outlive_test.go:runIn":                                             "the test build, output to a file in the canary folder",
+	"cmd/safesh/outlive_test.go:TestALateRefusalIsSaidByTheSessionsNextLine":       "echo and sleep through the test build; each refused write is aimed inside the test's temporary folder",
+	"cmd/safesh/outlive_test.go:TestWorkLeftRunningIsLogged":                       "true and sleep through the test build, in the canary folder",
+	"cmd/safesh/outlive_test.go:running":                                           "ps, reading one process the test's own line started",
+	"cmd/safesh/outlive_test.go:TestBangIsAProcessIDAndKillTakesOne":               "sleep, cat, nohup, true and false through the test build, in the canary folder; kill is given only process IDs the test's own lines started",
+	"cmd/safesh/outlive_test.go:TestALateRefusalCannotBeAimedAtAnotherSession":     "shells and sleep through the test build; each refused write is aimed inside the test's temporary folder",
+	"cmd/safesh/outlive_test.go:TestAFolderListThatVanishesRefusesTheRest":         "a sleep loop through the test build; removes only the test's own folder list",
+	"cmd/safesh/outlive_test.go:TestASaveThatIsNotAtomicDoesNotStopRunningWork":    "a sleep loop through the test build; rewrites and renames only the test's own owner files",
+	"cmd/safesh/outlive_test.go:TestWorkThatHoldsNothingOfAnEndedGrantRunsOn":      "shells, sleep and touch through the test build, in temporary folders; --revoke on the test's own grant file",
+	"cmd/safesh/outlive_test.go:TestKillReachesOnlyGroupsTheLineStarted":           "bash, sleep and perl; kill through the test build is aimed only at a group the test started and at its own line's job",
+	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":                       "a fixed table of scripts over harmless programs, under bash and inside the guard",
+	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":                        "builtins only; guardedOnly with no program allowed",
 }
 
 // execHelpers start whatever their caller passes, so a call to one counts
 // as starting a process.
-var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper", "newRig", "runPrefix"}
+var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper", "newRig", "runPrefix", "runToFile", "runIn", "running", "startLoops"}
 
 // containedHelpers may be called freely: they cannot reach the machine.
 var containedHelpers = []string{"syntaxOK", "traceErr"}
