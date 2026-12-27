@@ -289,7 +289,7 @@ others; the file's header says which tools read it.
 |---|---|
 | Builtins, expansion, control flow | The interpreter, in process |
 | `> file`, `>> file` | The path the kernel would reach is judged; that path is opened with no link followed and nothing truncated; the file the kernel says was opened is judged again; then it is truncated. See the two rules |
-| `<(…)`, `>(…)` | safesh makes the named pipe itself, not the library: in a folder of its own (`safesh-<random>`, mode 0700, made and opened without following a link) inside the first of the policy's temporary folders that opens and is judged writable, never in `$TMPDIR`, which the command can set. The pipe is made relative to that folder's descriptor, opened by name relative to it with no link followed, nothing created and nothing truncated, and the kernel must say the thing opened is a pipe. A file or link put in its place fails the open, and the command line stops with status 1. The pipes and the folder are removed when the command line ends |
+| `<(…)`, `>(…)` | safesh makes the named pipe itself, not the library: in a folder of its own (`safesh-<random>`, mode 0700, made and opened without following a link) inside the first of the policy's temporary folders that opens and is judged writable, never in `$TMPDIR`, which the command can set. The pipe is made relative to that folder's descriptor, opened by name relative to it with no link followed, nothing created and nothing truncated, and the kernel must say the thing opened is a pipe. A file or link put in its place fails the open, and the command line stops with status 1. The pipes and the folder are removed when the line and what it left running have ended |
 | `<> file` | Not supported by the interpreter: it prints `unhandled redirect op: <>` and opens nothing. A known gap |
 | External program | Policy check on the expanded arguments, then `sandbox-exec -p <profile> program …` |
 | `sh -c`, `bash -c`, `bash script` | Re-enters safesh, so the policy follows into nested shells. Under the launcher too, where safesh is reached by the name `safesh-prefix`. A refusal in the nested shell comes back to the shell that started it on a pipe of their own and is that shell's refusal: see "What an agent sees" |
@@ -415,6 +415,11 @@ that inherits it can only write to it, and anything that arrives is
 read as a refusal, so the worst it can do is stop its own command line
 with 126.
 
+A refusal in work the line left running, after its status was given,
+cannot change that status. It is printed on safesh's standard error,
+says so, is logged, and stops everything the line left running. A job
+that ends within 100 ms of the line is still part of the status.
+
 A kernel denial reaches the agent as the program's own "Operation not
 permitted". safesh cannot see which call was denied. A cheaper way than
 the log query to name the path was looked for in the kernel, and there
@@ -427,15 +432,61 @@ is none:
   query takes 0.7 to 2.3 s), so the log query would not have named the
   path either.
 
-So the note after a failed guarded program is built from the command
-itself, at no cost unless a program fails: each path among its
-arguments that its guard denies, with the reason (read-only; write but
-no removal; another project). It is worded as the likely cause. With no
-such path it is one line pointing at `safesh --explain`, which prints
-the policy as it applies from the current folder, and it says what a
-nested-sandbox failure (`sandbox_apply: Operation not permitted`)
-means. A path the program reached without being given it (a test
-several processes down) is not named.
+So the program's own words are the only sign of a refusal, and the note
+follows a failed guarded program only when those words are there to
+read: safesh marks the end of the program's standard output and error
+where they are regular files (Claude Code's are), and after a failure
+looks for "Operation not permitted" in what was added. Without it there
+is no note: a pipeline that closed early (status 141), a failed test and
+a missing pattern were all blamed on the guard before (27 December, the
+trial). The note names each path among the program's arguments that its
+guard denies, with the reason (read-only; write but no removal; another
+project), as the likely cause. With no such path it is one line pointing
+at `safesh --explain`, which prints the policy as it applies from the
+current folder, and it says what a nested-sandbox failure
+(`sandbox_apply: Operation not permitted`) means. A path the program
+reached without being given it (a test several processes down) is not
+named. Where the output went into a pipe (`2>&1 | tail`) or to
+`/dev/null`, there is nothing to read back and no note; the program's
+own message is all the agent gets.
+
+## What a line leaves running
+
+Where bash forks (a background job, `<(…)`, `>(…)`), the library starts a
+goroutine inside safesh, and a process that exits takes its goroutines
+with it. Until 27 December safesh exited when the line ended, and all
+that such a goroutine still had to do was lost without a word: `> >(…)`
+printed nothing or left its file empty, `{ make; touch done; } &` never
+touched, `touch x &` often never started, and EXIT-trap jobs, function
+jobs and pipeline jobs went the same way.
+
+A command line now runs in a second safesh (`--line=FD`, over a socket
+only the two share). It gives the status when the line ends, and stays
+until everything left running has finished; the first process, the one
+the harness waits for, exits with that status at once. So:
+
+- The status waits for `>(…)`, so its output is complete when the line
+  returns, for at most 10 s (one fed by a job that runs on never ends).
+  It does not wait for background jobs or `<(…)` beyond 100 ms.
+- `server &` returns at once and the server runs on, as in bash. A job of
+  shell code (`while …; done &`) runs on too.
+- Where every `&` statement of the line points both its streams away and
+  the line has no substitution, `eval`, `source`, `trap` or `exec`, the
+  second process lets go of the standard streams, so a harness that reads
+  them to the end is not held by the server. Otherwise it holds them, as
+  an unredirected job does in bash. A line that mixes redirected and
+  unredirected jobs holds them until the last job ends, where bash would
+  let go sooner.
+- Killing the first process before the line has ended stops the line. A
+  signal to it is passed on.
+- `echo` and `printf` into a pipe nothing reads any more end their
+  subshell with 141, as SIGPIPE does; without it
+  `while :; do echo y; done | head -1` never ended.
+- A pipe of a substitution that is moved or replaced while it is being
+  opened cannot be waited for. safesh says so, ends with status 1 and
+  stops waiting for anything left running.
+- `coproc` is refused before anything runs (status 2): the library has
+  none, and used to run the rest of the line without it.
 
 ## Log
 
@@ -738,8 +789,8 @@ it up again or move it to a later release.
    - do not replace `~/.local/bin/cv`, by a build, an install target or
      a copy: an older cv there stops this worker's jobs, and the guard
      does not protect the file;
-   - do not end a command line with `&` (the job is lost when the
-     command line ends); use the harness's own background mode.
+   - do not keep a process ID from `$!` for a later command line: it is
+     not one (see "Compatibility"); find the process with `pgrep`.
 
 8. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused`, `unguarded`,
    `inherited` and `grant` lines, and exit statuses that differ from
@@ -800,13 +851,13 @@ Fixed on the way: `>|` (Claude's wrapper uses it), zsh `${=var}`
 (translated to `$var`; 4 in the sample), and `printf` with a precision,
 which the interpreter's builtin rejects (handed to `/usr/bin/printf`).
 
-A gap found during the review work, not pinned by a test and not
-fixed: a job put in the background at the very end of a command line
-(`server &` with nothing after it) is lost. The interpreter runs it in
-its own process, and that process ends with the command line, before the
-program has started or with the subshell still in it. Bash leaves such a
-job running. With something after it (`server & sleep 2; curl …`) it
-runs. Seen 8 times of 8 with the real binary.
+What a line leaves running is compared through the real binary instead
+(`line_test.go`; see "What a line leaves running").
+
+Gaps seen on 27 December and not fixed: `$!` expands to the library's
+own job name (`g1`), not a process ID, and the builtin `kill` takes only
+such names, so `kill 12345` and `kill $(lsof -ti :8080)` fail with "no
+such job" (`/bin/kill` and `pkill` work). `coproc` is refused.
 
 Known gaps, pinned by `TestKnownGapsStillDiffer`: `PIPESTATUS`, file
 descriptors above 2, and the read-write redirect `<>` (the interpreter
@@ -946,6 +997,8 @@ project, nothing in the projects folder is lost at all.
   command or pass-through is in the log. Work handed to a running
   daemon, a job sent to cvd by a client that leaves out the mark, and a
   rewritten settings file or `~/.local/bin` program are not.
+- Every command line costs a second safesh process: about 7 ms more
+  (`safesh -c :` went from 10 to 17 ms, median of 60, 27 December).
 - macOS only. `sandbox-exec` is deprecated by Apple but is what Chromium,
   SwiftPM, Codex and Jevons use. On other systems the package builds and
   the interpreter's checks run; there is no kernel guard, and the tests
@@ -980,6 +1033,10 @@ project, nothing in the projects folder is lost at all.
   forged grant, the refusal in a subshell, the launcher's warnings. Like
   `guard_test.go` it skips inside a sandbox, so a run from under safesh
   does not cover it.
+- `cmd/safesh/line_test.go`: the real binary: what a line leaves running
+  is finished, a substitution's output is there when the line returns,
+  servers do not hold the line, loops into closed pipes end, and killing
+  the first process stops the line. Skips inside a sandbox.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 

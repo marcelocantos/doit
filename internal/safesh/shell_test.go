@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -447,35 +448,105 @@ func TestPassThroughIsTheWholeListedCommandOnly(t *testing.T) {
 	}
 }
 
-// After a guarded program fails, the note names the paths the command
-// gave that its guard denies, each with the reason.
+// toFile gives a run a standard error that is a file, as a harness does,
+// and returns a reader of it: the note about the write guard follows only
+// what a program wrote where safesh can read it back.
+func toFile(t *testing.T, o *Options) func() string {
+	f, err := os.OpenFile(filepath.Join(t.TempDir(), "stderr"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	o.Stderr = f
+	return func() string {
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+}
+
+// programSays is a stand-in for a program that writes text to standard
+// error and exits with status.
+func programSays(text string, status uint8) interp.ExecHandlerFunc {
+	return func(ctx context.Context, _ []string) error {
+		io.WriteString(interp.HandlerCtx(ctx).Stderr, text)
+		if status == 0 {
+			return nil
+		}
+		return interp.ExitStatus(status)
+	}
+}
+
+const eperm = "cp: cannot write: Operation not permitted\n"
+
+// After the kernel refuses a guarded program, the note names the paths the
+// command gave that its guard denies, each with the reason.
 func TestFailureNoteNamesTheDeniedPathsTheCommandGave(t *testing.T) {
 	w := newWorld(t)
-	failing := func(o *Options) {
-		o.Exec = func(_ context.Context, args []string) error { return interp.ExitStatus(1) }
-		o.Self = "/opt/safesh/bin/safesh"
+	noted := func(dir, src string) (outcome, string) {
+		var read func() string
+		res := interpret(t, w, dir, src, false, func(o *Options) {
+			o.Exec, o.Self = programSays(eperm, 1), "/opt/safesh/bin/safesh"
+			read = toFile(t, o)
+		})
+		_, note, _ := strings.Cut(read(), "safesh: note: ")
+		return res, note
 	}
 	doc := filepath.Join(w.home, "Documents", "thesis.txt")
-	res := interpret(t, w, w.projA, `cp src/main.go "$HOME/Documents/thesis.txt"`, false, failing)
-	if res.status != 1 || !strings.Contains(res.stderr, doc+": read-only here") || strings.Contains(res.stderr, "main.go:") {
-		t.Errorf("status %d, note:\n%s", res.status, res.stderr)
+	res, note := noted(w.projA, `cp src/main.go "$HOME/Documents/thesis.txt"`)
+	if res.status != 1 || !strings.Contains(note, doc+": read-only here") || strings.Contains(note, "main.go:") {
+		t.Errorf("status %d, note:\n%s", res.status, note)
 	}
-	res = interpret(t, w, w.projA, `tool --out=../projB/unpushed.txt.new && true`, false, failing)
-	if strings.Contains(res.stderr, "projB") {
-		t.Errorf("a named project is in reach and must not be hinted:\n%s", res.stderr)
+	if _, note = noted(w.projA, `tool --out=../projB/unpushed.txt.new && true`); strings.Contains(note, "projB") {
+		t.Errorf("a named project is in reach and must not be hinted:\n%s", note)
 	}
-	res = interpret(t, w, w.home, `python3 clean.py work/org/projB/unpushed.txt rescue/handover.md`, false, failing)
+	_, note = noted(w.home, `python3 clean.py work/org/projB/unpushed.txt rescue/handover.md`)
 	for _, want := range []string{filepath.Join(w.keep, "handover.md") + ": may be written, but nothing there may be removed", "/opt/safesh/bin/safesh --explain"} {
-		if !strings.Contains(res.stderr, want) {
-			t.Errorf("note lacks %q:\n%s", want, res.stderr)
+		if !strings.Contains(note, want) {
+			t.Errorf("note lacks %q:\n%s", want, note)
 		}
 	}
 	// No path to point at: one short line, and none when nothing failed.
-	res = interpret(t, w, w.projA, `grep -q needle src/main.go`, false, failing)
-	if n := strings.Count(res.stderr, "\n"); n != 1 || !strings.Contains(res.stderr, "Operation not permitted") {
-		t.Errorf("generic note is %d lines:\n%s", n, res.stderr)
+	if _, note = noted(w.projA, `grep -q needle src/main.go`); strings.Count(note, "\n") != 1 || !strings.Contains(note, "it is the write guard") {
+		t.Errorf("generic note:\n%s", note)
 	}
-	if res = interpret(t, w, w.projA, `grep -q needle src/main.go || true`, false, failing); res.stderr != "" {
-		t.Errorf("a command that succeeded got a note:\n%s", res.stderr)
+	if _, note = noted(w.projA, `grep -q needle src/main.go || true`); note != "" {
+		t.Errorf("a command that succeeded got a note:\n%s", note)
+	}
+}
+
+// The trial's case: `cv -status | head` under pipefail ended 141, and a
+// test failed, and both times safesh blamed the write guard. A failure
+// that says nothing of a refusal gets no note, even where the command
+// named a path the guard denies.
+func TestNoNoteWithoutARefusal(t *testing.T) {
+	w := newWorld(t)
+	doc := `"$HOME/Documents/thesis.txt"`
+	for _, c := range []struct {
+		name, src, says string
+		status          uint8
+		before          string
+	}{
+		{name: "closed pipe", src: `set -o pipefail; cv -status | head`, status: 141},
+		{name: "failed test", src: `go test ./...`, says: "--- FAIL: TestX\nFAIL\n", status: 1},
+		{name: "missing pattern", src: `grep -q needle ` + doc, status: 1},
+		{name: "a refusal printed before this program", src: `grep -q needle ` + doc, status: 1, before: eperm},
+	} {
+		var read func() string
+		res := interpret(t, w, w.projA, c.src, false, func(o *Options) {
+			o.Exec = programSays(c.says, c.status)
+			read = toFile(t, o)
+			io.WriteString(o.Stderr, c.before)
+		})
+		if res.status != int(c.status) || strings.Contains(read(), "safesh: note") {
+			t.Errorf("%s: status %d, stderr:\n%s", c.name, res.status, read())
+		}
+	}
+	// Output that went where it cannot be read back is no evidence.
+	res := interpret(t, w, w.projA, `touch x`, false, func(o *Options) { o.Exec = programSays(eperm, 1) })
+	if strings.Contains(res.stderr, "safesh: note") {
+		t.Errorf("a note with nothing to read back:\n%s", res.stderr)
 	}
 }

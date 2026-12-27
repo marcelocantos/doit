@@ -21,6 +21,9 @@
 //	safesh --revoke --path P            take a grant back
 //	safesh --may-write PATH...          would the policy let a command write here?
 //	safesh --guard-mark                 print the file that marks the guard for cv
+//
+// Each command line runs in a second safesh, so that what it leaves
+// running is finished after the status is given (line.go).
 package main
 
 import (
@@ -121,10 +124,20 @@ func markFault(policy *safesh.Policy, self string) string {
 		safesh.GuardProbe, safesh.GuardMark, got)
 }
 
-func main() { os.Exit(run(os.Args)) }
+func main() {
+	detach = true
+	os.Exit(run(os.Args))
+}
 
 func run(argv []string) int {
 	args := argv[1:]
+	// Set by safesh itself on the process that runs a line; see line.go.
+	var line *os.File
+	if len(args) > 0 {
+		if f, ok := joinLine(args[0]); ok {
+			line, args = f, args[1:]
+		}
+	}
 	// Set by safesh itself when a command starts a shell; see NestedFlag.
 	// A nested shell says its refusals to the shell that started it,
 	// on the channel that shell gave it, so that no command line can
@@ -305,6 +318,10 @@ func run(argv []string) int {
 		}
 	}
 script:
+	// Run in a second process, before anything is read from standard input.
+	if detach && line == nil {
+		return startLine(argv, self, report)
+	}
 	if !haveSrc {
 		var data []byte
 		if len(args) > 0 {
@@ -322,6 +339,9 @@ script:
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	if line != nil {
+		o.LineDone = lineDone(line, func() { os.Exit(137) })
+	}
 	return runShell(ctx, src, o)
 }
 

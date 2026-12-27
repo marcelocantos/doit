@@ -144,16 +144,18 @@ func exists(path string) bool {
 func TestStrayRemovalSeveralProcessesDown(t *testing.T) {
 	skipIfNested(t)
 	w := newWorld(t)
-	var out, errs bytes.Buffer
-	status := Run(context.Background(), `"$TESTBIN"`, Options{
+	var out bytes.Buffer
+	o := Options{
 		Policy: w.policy, Dir: w.projA,
 		Env:    []string{"TESTBIN=" + os.Args[0], wipeEnv + "=" + w.home, depthEnv + "=3", "PATH=/usr/bin:/bin", "TMPDIR=" + os.TempDir()},
-		Stdout: &out, Stderr: &errs,
-		Exec: guardedOnly(t, os.Args[0]),
-		Log:  &Log{Path: filepath.Join(w.root, "log", "safesh.jsonl")},
-	})
+		Stdout: &out,
+		Exec:   guardedOnly(t, os.Args[0]),
+		Log:    &Log{Path: filepath.Join(w.root, "log", "safesh.jsonl")},
+	}
+	errs := toFile(t, &o)
+	status := Run(context.Background(), `"$TESTBIN"`, o)
 	if status == 0 {
-		t.Errorf("the removal reported success; it should have been stopped part way\n%s", errs.String())
+		t.Errorf("the removal reported success; it should have been stopped part way\n%s", errs())
 	}
 	for _, survivor := range []string{
 		filepath.Join(w.home, "Documents", "thesis.txt"),
@@ -174,10 +176,10 @@ func TestStrayRemovalSeveralProcessesDown(t *testing.T) {
 			t.Errorf("%s is still there, so the helper never ran its removal and this test proves nothing", strings.TrimPrefix(taken, w.home))
 		}
 	}
-	if !strings.Contains(errs.String(), "it is the write guard") {
-		t.Errorf("the agent was not told why the program failed:\n%s", errs.String())
+	if !strings.Contains(errs(), "safesh: note: a program reported") {
+		t.Errorf("the agent was not told why the program failed:\n%s", errs())
 	}
-	t.Logf("what the agent sees:\n%s", lastLines(errs.String(), 3))
+	t.Logf("what the agent sees:\n%s", lastLines(errs(), 3))
 }
 
 // The same binary started from a folder in no project can remove

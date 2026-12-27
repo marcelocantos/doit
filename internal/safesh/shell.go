@@ -63,14 +63,29 @@ type Options struct {
 	// Report is set in a shell a command started: its refusals go to
 	// the shell that started it, which says them. See nested.go.
 	Report io.Writer
+	// LineDone, when set, is told the status as soon as the line has
+	// ended; Run then finishes what the line left running before it
+	// returns. quiet says none of that will write to the standard
+	// streams of this process. See async.go.
+	LineDone func(status int, quiet bool)
 }
 
 type shell struct {
 	o        Options
 	command  string
 	started  atomic.Int64
-	failed   atomic.Bool // a guarded program exited non-zero
+	denied   atomic.Bool // a guarded program failed saying the kernel refused it
 	refusals atomic.Int64
+	// ended is set once the line's status is given. writers counts the
+	// >(…) substitutions that status waits for; detachedSubst and quiet
+	// are read from the text before it runs. See async.go.
+	ended         atomic.Bool
+	writers       atomic.Int64
+	detachedSubst map[syntax.Pos]bool
+	quiet         bool
+	// stranded closes when a substitution can never finish; see strand.
+	stranded   chan struct{}
+	strandOnce sync.Once
 	// broken says safesh itself could not do what the command line
 	// needs (a pipe for a process substitution), and stopped it.
 	broken atomic.Bool
@@ -118,8 +133,8 @@ func Run(ctx context.Context, src string, o Options) int {
 		o.Name = "safesh"
 	}
 	start := time.Now()
-	s := &shell{o: o, command: src}
-	status := s.run(ctx, src)
+	s := &shell{o: o, command: src, stranded: make(chan struct{})}
+	status, rest := s.run(ctx, src)
 	ms := time.Since(start).Milliseconds()
 	var grants []string
 	for _, g := range o.Policy.Grants {
@@ -127,17 +142,23 @@ func Run(ctx context.Context, src string, o Options) int {
 	}
 	o.Log.Append(Event{Kind: "run", Dir: o.Dir, Command: src, Exit: &status, Millis: &ms,
 		Started: int(s.started.Load()), Harness: harness(o.Env), Grants: grants})
-	if status != 0 && s.failed.Load() && s.refusals.Load() == 0 && !o.Quiet && !o.Inherited {
+	if status != 0 && s.denied.Load() && s.refusals.Load() == 0 && !o.Quiet && !o.Inherited {
 		fmt.Fprint(o.Stderr, s.failureNote())
 	}
+	s.ended.Store(true)
+	if o.LineDone != nil {
+		o.LineDone(status, s.quiet && s.writers.Load() == 0)
+	}
+	rest()
 	return status
 }
 
-// failureNote is the line added after a guarded program fails. The
-// kernel does not say which call it denied, and on this macOS a profile
-// applied by sandbox-exec leaves nothing in the system log either, so
-// the note names the paths the command itself gave that its guard
-// denies. It is a likely cause, said as one, not a finding.
+// failureNote is the line added after a guarded program fails saying the
+// kernel refused it (see note.go). The kernel does not say which call it
+// denied, and on this macOS a profile applied by sandbox-exec leaves
+// nothing in the system log either, so the note names the paths the
+// command itself gave that its guard denies. It is a likely cause, said
+// as one, not a finding.
 func (s *shell) failureNote() string {
 	explain := "safesh --explain"
 	if s.o.Self != "" {
@@ -146,10 +167,10 @@ func (s *shell) failureNote() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.hints) == 0 {
-		return "safesh: note: if that failure is \"Operation not permitted\", it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove. (If it is \"sandbox_apply: Operation not permitted\", the program starts a sandbox of its own, which cannot nest. For swift build, test, run or package add --disable-sandbox: this guard already fences it. For anything else give the owner the exact command and folder.)\n"
+		return "safesh: note: a program reported \"Operation not permitted\". If it was writing or removing, it is the write guard, which sudo, chmod and retries cannot change. `" + explain + "` lists what this folder may write and remove. (If it is \"sandbox_apply: Operation not permitted\", the program starts a sandbox of its own, which cannot nest. For swift build, test, run or package add --disable-sandbox: this guard already fences it. For anything else give the owner the exact command and folder.)\n"
 	}
 	var b strings.Builder
-	b.WriteString("safesh: note: if that failure is \"Operation not permitted\", the likely cause is a path this command named:\n")
+	b.WriteString("safesh: note: a program reported \"Operation not permitted\"; the likely cause is a path this command named:\n")
 	for _, h := range s.hints {
 		b.WriteString("  " + h + "\n")
 	}
@@ -157,9 +178,8 @@ func (s *shell) failureNote() string {
 	return b.String()
 }
 
-// hint records, for a guarded program that failed, each path it was
-// given that its guard denies writing or removing. It costs a few
-// string comparisons and nothing unless a program fails.
+// hint records, for a guarded program the kernel refused, each path it
+// was given that its guard denies writing or removing.
 func (s *shell) hint(dir string, args, scope []string) {
 	pol := s.o.Policy
 	for _, a := range args[min(1, len(args)):] {
@@ -200,8 +220,9 @@ func present(path string) bool {
 	return err == nil
 }
 
-func (s *shell) run(ctx context.Context, src string) int {
+func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 	o := s.o
+	rest = func() {}
 	parse := func(src string) (*syntax.File, error) {
 		return syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(src), o.Name)
 	}
@@ -216,7 +237,14 @@ func (s *shell) run(ctx context.Context, src string) int {
 	if err != nil {
 		fmt.Fprintf(o.Stderr, "safesh: syntax error: %v\n"+
 			"  safesh reads bash syntax. Rewrite the command in plain bash; zsh-only forms are not accepted.\n", err)
-		return 2
+		return 2, rest
+	}
+	// The interpreter has no coprocesses, and would run the line without
+	// the one it was written around.
+	if coproc := s.scan(file); coproc != nil {
+		fmt.Fprintf(o.Stderr, "safesh: line %d: coproc is not supported, so nothing was run.\n"+
+			"  Use a pipeline, or a background job that reads and writes files.\n", coproc.Pos().Line())
+		return 2, rest
 	}
 	// The interpreter has no noclobber, so ">|" (which Claude Code's
 	// wrapper uses) is plain ">".
@@ -245,30 +273,49 @@ func (s *shell) run(ctx context.Context, src string) int {
 	r, err := interp.New(opts...)
 	if err != nil {
 		fmt.Fprintf(o.Stderr, "safesh: %v\n", err)
-		return 2
+		return 2, rest
 	}
-	// Cancelled only by a refusal. A background job that is still
-	// running when the command line ends is left running, as bash
-	// leaves it; cancelling here would kill it.
+	// Cancelled by a refusal or by the caller's ctx. Both stop what the
+	// line left running; the end of the line does not.
 	ctx, s.stop = context.WithCancel(ctx)
 	err = r.Run(ctx, file)
-	s.scratch.finish()
+	background := make(chan struct{})
+	go func() {
+		r.WaitBackground()
+		close(background)
+	}()
+	wait := func() {
+		select {
+		case <-background:
+		case <-s.stranded:
+		}
+	}
+	rest = func() {
+		wait()
+		s.scratch.finish()
+		s.stop()
+	}
+	if o.LineDone == nil {
+		wait()
+	} else {
+		s.settle(background)
+	}
 	var exit interp.ExitStatus
 	switch {
 	// A refusal anywhere is the status of the whole command line: in a
 	// subshell, a substitution or a background job the interpreter would
 	// otherwise carry on, or report the status of something else.
 	case s.refusals.Load() > 0 || errors.Is(err, errRefused):
-		return RefusedStatus
+		return RefusedStatus, rest
 	case s.broken.Load():
-		return 1
+		return 1, rest
 	case err == nil:
-		return 0
+		return 0, rest
 	case errors.As(err, &exit):
-		return int(exit)
+		return int(exit), rest
 	default:
 		fmt.Fprintf(o.Stderr, "safesh: %v\n", err)
-		return 1
+		return 1, rest
 	}
 }
 
@@ -277,9 +324,16 @@ func (s *shell) run(ctx context.Context, src string) int {
 var printfPrecision = regexp.MustCompile(`%[-+ 0#]*[0-9*]*\.[0-9*]*[a-zA-Z]`)
 
 // call sees every simple command, builtins included, after expansion.
-func (s *shell) call(_ context.Context, args []string) ([]string, error) {
+func (s *shell) call(ctx context.Context, args []string) ([]string, error) {
 	switch args[0] {
-	case "printf":
+	case "echo", "printf":
+		// As SIGPIPE would end the subshell; see readerGone.
+		if !(len(args) > 1 && args[0] == "printf" && args[1] == "-v") && readerGone(interp.HandlerCtx(ctx).Stdout) {
+			return []string{"exit", "141"}, nil
+		}
+		if args[0] == "echo" {
+			break
+		}
 		// Hand a format the builtin cannot do to the system's printf.
 		if len(args) > 1 && args[1] != "-v" && printfPrecision.MatchString(args[1]) {
 			return append([]string{"/usr/bin/printf"}, args[1:]...), nil
@@ -423,9 +477,10 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		}
 		scope := pol.RemoveScope(hc.Dir, args)
 		guarded := append([]string{SandboxExec, "-p", pol.Profile(scope), path}, args[1:]...)
+		output := markOutput(hc.Stdout, hc.Stderr)
 		err = next(ctx, guarded)
-		if err != nil {
-			s.failed.Store(true)
+		if err != nil && output.sayRefused() {
+			s.denied.Store(true)
 			s.hint(hc.Dir, args, scope)
 		}
 		return err

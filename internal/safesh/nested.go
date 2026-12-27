@@ -144,7 +144,11 @@ func (s *shell) deliver(message string) {
 	s.refusals.Add(1)
 	s.mu.Lock()
 	if !SendRefusal(s.o.Report, message) {
-		fmt.Fprint(s.o.Stderr, message+"  safesh stopped this command line here: the rest of it did not run.\n")
+		after := "  safesh stopped this command line here: the rest of it did not run.\n"
+		if s.ended.Load() {
+			after = "  This was in work the command line left running, after its status was given. safesh stopped all of it.\n"
+		}
+		fmt.Fprint(s.o.Stderr, message+after)
 	}
 	s.mu.Unlock()
 	if s.stop != nil {
