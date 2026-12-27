@@ -36,6 +36,26 @@ func (r *recorder) exec(_ context.Context, args []string) error {
 	return nil
 }
 
+// syncBuffer takes writes from more than one goroutine, as the files the
+// real shell writes to do: a process substitution's can still be writing
+// when Run returns.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type outcome struct {
 	status         int
 	stdout, stderr string
@@ -48,7 +68,7 @@ type outcome struct {
 func interpret(t *testing.T, w *world, dir, src string, startNothing bool, edit func(*Options)) outcome {
 	t.Helper()
 	rec := &recorder{t: t, none: startNothing}
-	var out, errs bytes.Buffer
+	var out, errs syncBuffer
 	logPath := filepath.Join(w.root, "log", "safesh.jsonl")
 	os.Remove(logPath)
 	o := Options{
