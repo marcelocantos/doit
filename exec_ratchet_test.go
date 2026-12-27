@@ -89,6 +89,7 @@ var realExecution = map[string]string{
 	// safesh's real binary: a test build whose owner files are fixed to
 	// the test's temporary folder and whose folder list opens one canary
 	// folder there, so nothing it starts can write anywhere else.
+	"cmd/safesh/main_test.go:TestLauncherStartsNothingOnAFault":             "the launcher script, with stand-ins for safesh and claude that print one line",
 	"cmd/safesh/e2e_test.go:newRig":                                         "go build of the test binary into the temporary folder",
 	"cmd/safesh/e2e_test.go:runPrefix":                                      "the test build, whose policy opens only the canary folder",
 	"cmd/safesh/e2e_test.go:TestTheRealBinaryUnderTheLauncherName":          "shells, touch, ls, ln and xargs through the test build, in the canary folder",

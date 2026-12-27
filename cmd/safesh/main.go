@@ -10,7 +10,9 @@
 //	safesh                              read the script from standard input
 //	safesh --prefix 'command'           the form of CLAUDE_CODE_SHELL_PREFIX
 //	safesh --explain                    what the policy allows from here
-//	safesh --check                      read the owner's files and report faults
+//	safesh --check                      read the owner's files and report faults:
+//	                                    status 0 ok, 1 warnings, 3 the guard
+//	                                    cannot be relied on
 //	safesh --default-folders            print the built-in folder list
 //	safesh --default-policy             print the built-in policy file
 //	safesh --grant --path P --minutes N --reason R --by WHO [--remove]
@@ -71,13 +73,44 @@ var markAnswers = func(profile, self string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// insideGuard and ownAnswers ask the kernel about this process. A test
+// replaces them.
+var (
+	insideGuard = safesh.InsideGuard
+	ownAnswers  = safesh.GuardAnswers
+)
+
+// checkFaultStatus is the status of a --check that found the guard
+// cannot be relied on. The launcher starts no session on it.
+const checkFaultStatus = 3
+
+// guardMarked reports whether the two answers are the ones cv takes for
+// safesh's guard.
+func guardMarked(answers string) bool {
+	return answers == "EPERM EACCES" || answers == "EPERM created"
+}
+
+// inheritedFault says what is wrong when this process is already inside
+// a sandbox, or "" when that sandbox is safesh's own guard. Inside any
+// other, programs get that sandbox and no guard of safesh's, and the
+// mark cannot be checked.
+func inheritedFault() string {
+	probe, mark := ownAnswers()
+	if guardMarked(probe + " " + mark) {
+		return ""
+	}
+	return fmt.Sprintf("this check ran inside a sandbox that is not safesh's guard (creating %s and %s answered %q, not \"EPERM EACCES\"), "+
+		"so programs would get that sandbox and no guard of safesh's own, and the mark cv looks for cannot be checked. Start the session outside it",
+		safesh.GuardProbe, safesh.GuardMark, probe+" "+mark)
+}
+
 // markFault says what is wrong with the guard's mark, or "" when a
 // program inside the guard gets the two answers cv takes for safesh's.
 // With any other answer cv would hand a job submitted from under safesh
 // to its daemon unmarked, and the job would run outside the guard.
 func markFault(policy *safesh.Policy, self string) string {
 	got, err := markAnswers(policy.Profile(nil), self)
-	if err == nil && (got == "EPERM EACCES" || got == "EPERM created") {
+	if err == nil && guardMarked(got) {
 		return ""
 	}
 	if err != nil {
@@ -158,7 +191,7 @@ func run(argv []string) int {
 		Dir:    dir, Env: os.Environ(),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Self:      self,
-		Inherited: safesh.InsideGuard(),
+		Inherited: insideGuard(),
 		Log:       &safesh.Log{Path: policy.LogPath},
 		Report:    reportWriter(report),
 	}
@@ -320,16 +353,14 @@ func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) 
 	fmt.Printf("policy:       %s\nlog:          %s\nsafesh:       %s\n", policy.Source, policy.LogPath, self)
 	fmt.Printf("pass-through: %d command(s)\nunguarded:    %d program rule(s), %d project command(s)\n",
 		len(policy.PassThrough), len(policy.Unguarded), len(policy.Commands))
-	if inherited {
-		fmt.Println("note: this check ran inside a sandbox; programs would inherit that one and get no guard of safesh's own")
-	}
 	report := policy.Check(self, os.Getenv("PATH"))
-	// Inside another sandbox no guard of safesh's own is applied, so
-	// there is no mark to check: the note above says so.
+	// A fault is not the owner's to weigh: with it the guard is not
+	// what a session would take it for.
+	var fault string
 	if !inherited {
-		if fault := markFault(policy, self); fault != "" {
-			report.Warnings = append(report.Warnings, fault)
-		}
+		fault = markFault(policy, self)
+	} else if fault = inheritedFault(); fault == "" {
+		report.Notes = append(report.Notes, "this check ran inside safesh's guard: programs inherit it, and it carries the mark cv looks for")
 	}
 	for _, n := range report.Notes {
 		fmt.Println("note:", n)
@@ -337,12 +368,17 @@ func check(policy *safesh.Policy, self string, inherited bool, log *safesh.Log) 
 	for _, w := range report.Warnings {
 		fmt.Println("warning:", w)
 	}
-	status, verdict := 0, "ok"
+	status, verdict, found := 0, "ok", report.Warnings
 	if len(report.Warnings) > 0 {
 		status, verdict = 1, fmt.Sprintf("%d warning(s)", len(report.Warnings))
 	}
+	if fault != "" {
+		fmt.Println("fault:", fault)
+		status, verdict = checkFaultStatus, "FAULT, "+verdict
+		found = append([]string{fault}, found...)
+	}
 	log.Append(safesh.Event{Kind: "check", Path: self, Exit: &status,
-		Why: policy.Source + "; " + verdict + ": " + strings.Join(append(report.Warnings, report.Notes...), " | ")})
+		Why: policy.Source + "; " + verdict + ": " + strings.Join(append(found, report.Notes...), " | ")})
 	if status == 0 {
 		fmt.Println("ok")
 	}

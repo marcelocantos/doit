@@ -4,9 +4,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -35,6 +38,9 @@ func setup(t *testing.T, policy string) *fixture {
 	}
 	f := &fixture{dir: dir}
 	oldFile, oldPass, oldRun, oldMark := filesRoot, passThrough, runShell, markAnswers
+	oldInside, oldOwn := insideGuard, ownAnswers
+	// The same answers wherever the tests run, in a sandbox or not.
+	insideGuard = func() bool { return false }
 	filesRoot = dir
 	markAnswers = func(string, string) (string, error) { return "EPERM EACCES", nil }
 	passThrough = func(command string, env []string) error {
@@ -45,7 +51,10 @@ func setup(t *testing.T, policy string) *fixture {
 		f.interpreted = append(f.interpreted, src)
 		return 0
 	}
-	t.Cleanup(func() { filesRoot, passThrough, runShell, markAnswers = oldFile, oldPass, oldRun, oldMark })
+	t.Cleanup(func() {
+		filesRoot, passThrough, runShell, markAnswers = oldFile, oldPass, oldRun, oldMark
+		insideGuard, ownAnswers = oldInside, oldOwn
+	})
 	return f
 }
 
@@ -201,22 +210,19 @@ func TestACommandCannotGrantItself(t *testing.T) {
 }
 
 // `safesh --check` asks the kernel, inside the guard's own profile,
-// whether the guard carries the mark cv looks for, and warns when the
-// answer is any other: a job submitted from under such a guard would run
-// outside it.
-func TestCheckWarnsWhenTheGuardIsNotMarked(t *testing.T) {
+// whether the guard carries the mark cv looks for. Any other answer is a
+// fault, status 3, on which the launcher starts no session: a job
+// submitted from under such a guard would run outside it.
+func TestCheckFailsWhenTheGuardIsNotMarked(t *testing.T) {
 	// Nothing in this policy for --check to warn about but the mark.
 	setup(t, "version: 1\nlog: /nonexistent/safesh-test-log/safesh.jsonl\n")
-	if safesh.InsideGuard() {
-		t.Skip("inside another sandbox safesh applies no guard of its own, so --check has no mark to ask about")
-	}
 	var profiles []string
 	for answer, want := range map[string]int{
 		"EPERM EACCES":  0,
-		"EPERM created": 0, // root
-		"EPERM EPERM":   1, // the profile lacks the mark
-		"EACCES EACCES": 1, // the profile denies no write there
-		"":              1, // the question could not be put
+		"EPERM created": 0,                // root
+		"EPERM EPERM":   checkFaultStatus, // the profile lacks the mark
+		"EACCES EACCES": checkFaultStatus, // the profile denies no write there
+		"":              checkFaultStatus, // the question could not be put
 	} {
 		markAnswers = func(profile, _ string) (string, error) {
 			profiles = append(profiles, profile)
@@ -229,6 +235,72 @@ func TestCheckWarnsWhenTheGuardIsNotMarked(t *testing.T) {
 	for _, profile := range profiles {
 		if !strings.Contains(profile, safesh.GuardMark) {
 			t.Errorf("--check asked inside a profile without the mark:\n%s", profile)
+		}
+	}
+}
+
+// Inside a sandbox safesh applies no guard of its own, so the mark test
+// cannot be put to one. That is a fault unless the sandbox is safesh's
+// own guard, which the kernel says of this very process.
+func TestCheckInsideASandbox(t *testing.T) {
+	setup(t, "version: 1\nlog: /nonexistent/safesh-test-log/safesh.jsonl\n")
+	insideGuard = func() bool { return true }
+	markAnswers = func(string, string) (string, error) {
+		t.Error("a sandbox cannot be applied inside another")
+		return "", nil
+	}
+	for _, c := range []struct {
+		probe, mark string
+		want        int
+	}{
+		{"EPERM", "EACCES", 0},                 // safesh's guard
+		{"EPERM", "EPERM", checkFaultStatus},   // some other sandbox
+		{"EACCES", "EACCES", checkFaultStatus}, // contradicts insideGuard: not known to be safesh's
+	} {
+		ownAnswers = func() (string, string) { return c.probe, c.mark }
+		if got := run([]string{"safesh", "--check"}); got != c.want {
+			t.Errorf("answers %s %s: --check returned %d, want %d", c.probe, c.mark, got, c.want)
+		}
+	}
+}
+
+// The launcher starts Claude Code after a clean check or one with
+// warnings, and not after a fault. The safesh here is a stand-in that
+// only reports a status, so this runs in any sandbox.
+func TestLauncherStartsNothingOnAFault(t *testing.T) {
+	launcher, err := os.ReadFile("claude-safesh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		status string
+		start  bool
+	}{{"0", true}, {"1", true}, {"2", false}, {strconv.Itoa(checkFaultStatus), false}} {
+		bin := t.TempDir()
+		for name, text := range map[string]string{
+			"claude-safesh": string(launcher),
+			"safesh":        "#!/bin/sh\necho 'fault: the guard is not marked'\nexit " + c.status + "\n",
+			"claude":        "#!/bin/sh\necho started\n",
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(text), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("safesh", filepath.Join(bin, safesh.PrefixName)); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", filepath.Join(bin, "claude-safesh"))
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "SAFESH_CLAUDE=" + filepath.Join(bin, "claude")}
+		var out, errs bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		err := cmd.Run()
+		if started := out.String() == "started\n"; started != c.start {
+			t.Errorf("check status %s: started = %v, want %v\n%s", c.status, started, c.start, errs.String())
+		}
+		if !c.start {
+			if cmd.ProcessState.ExitCode() != 126 || !strings.Contains(errs.String(), "fault: the guard is not marked") {
+				t.Errorf("check status %s: %v, want exit 126 and the reason\n%s", c.status, err, errs.String())
+			}
 		}
 	}
 }

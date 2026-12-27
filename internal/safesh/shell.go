@@ -93,6 +93,11 @@ const PrefixName = "safesh-prefix"
 // program starter. The shipped binary carries no test code.
 var mustFake bool
 
+// GuardedEnv, set to 1, asks cv for a guarded job. safesh sets it for
+// the programs it guards. cv also asks the kernel (GuardMark); the
+// variable can only add the mark, never remove it.
+const GuardedEnv = "CV_GUARDED"
+
 // NestedFlag is the first argument safesh gives itself when a command
 // starts a shell, alone or as --nested=FD (see nested.go). A nested
 // safesh never passes a command through: only the harness's own start,
@@ -221,9 +226,15 @@ func (s *shell) run(ctx context.Context, src string) int {
 		}
 		return true
 	})
+	// Not inside an inherited sandbox: safesh guards nothing there, and
+	// only its own guard marks a job.
+	env := o.Env
+	if !o.Inherited {
+		env = append(slices.Clip(env), GuardedEnv+"=1")
+	}
 	opts := []interp.RunnerOption{
 		interp.Dir(o.Dir),
-		interp.Env(expand.ListEnviron(o.Env...)),
+		interp.Env(expand.ListEnviron(env...)),
 		interp.StdIO(o.Stdin, o.Stdout, o.Stderr),
 		interp.Params(append(append(append([]string{}, o.Set...), "--"), o.Params...)...),
 		interp.OpenHandler(s.open),
@@ -424,11 +435,12 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 // unguardedStart is the argument vector that starts program outside the
 // guard: by the path that was judged, and without the variables in env
 // that would make it load code or pick a toolchain of the command
-// line's choosing (see Scrubbed).
+// line's choosing (see Scrubbed). GuardedEnv goes too: safesh sets it
+// for what it guards, and this program is not guarded.
 func unguardedStart(env expand.Environ, program string, args []string) []string {
 	var names, drop []string
 	env.Each(func(name string, vr expand.Variable) bool {
-		if vr.Exported && Scrubbed(name) {
+		if vr.Exported && (Scrubbed(name) || name == GuardedEnv) {
 			names = append(names, name)
 		}
 		return true

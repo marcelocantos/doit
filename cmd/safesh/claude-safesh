@@ -26,7 +26,9 @@ fail() {
 
 # A policy file safesh refuses would fail every command of the session.
 # Say so once, here, instead. Warnings (status 1) are the owner's to
-# weigh: they are printed and do not stop the session.
+# weigh: they are printed and do not stop the session. A fault (status
+# 3: the guard is not marked for cv, or safesh is inside another sandbox
+# and would apply no guard) does stop it.
 status=0
 report=$("$here/safesh" --check 2>&1) || status=$?
 case $status in
@@ -34,6 +36,10 @@ case $status in
 1)
 	echo "claude-safesh: safesh --check has warnings; the session starts anyway:" >&2
 	echo "$report" >&2
+	;;
+3)
+	echo "$report" >&2
+	fail "safesh --check says the guard cannot be relied on: see the line starting \"fault:\" above"
 	;;
 *)
 	echo "$report" >&2

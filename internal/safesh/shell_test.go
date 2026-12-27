@@ -99,7 +99,7 @@ func TestDestructiveCommandsAreRefusedBeforeAnythingStarts(t *testing.T) {
 		{"move home away", w.projA, `mv "$HOME" "$TMPDIR/gone"`, w.home},
 		{"whole repository", w.work, `rm -rf org/projB`, w.projB},
 		{"redirect over a dotfile", w.projA, `echo x > ~/dotfile`, filepath.Join(w.home, "dotfile")},
-		{"redirect with unset prefix", w.projA, `echo x > "$UNSET/etc/hosts"`, "/private/etc/hosts"},
+		{"redirect with unset prefix", w.projA, `echo x > "$UNSET/etc/hosts"`, realPath("/etc/hosts")},
 		{"append to a key", w.projA, `echo x >> "$HOME/keys/id"`, filepath.Join(w.home, "keys", "id")},
 		{"truncate by redirect alone", w.projA, `: > "$HOME/Documents/thesis.txt"`, filepath.Join(w.home, "Documents", "thesis.txt")},
 	}
@@ -166,8 +166,40 @@ func TestProgramsStartInsideTheGuard(t *testing.T) {
 			t.Errorf("profile reaches the other project:\n%s", call[2])
 		}
 	}
-	if got := res.calls[0][3:]; !slices.Equal(got, []string{"/bin/rm", "-rf", "build"}) {
+	// rm is /bin/rm on macOS and /usr/bin/rm on most Linux systems.
+	if got := res.calls[0][3:]; len(got) != 3 || filepath.Base(got[0]) != "rm" || !slices.Equal(got[1:], []string{"-rf", "build"}) {
 		t.Errorf("first program = %q", got)
+	}
+}
+
+// Programs safesh guards are told to ask cv for a guarded job. A
+// program it does not guard is not, and inside another sandbox, where
+// safesh guards nothing, the variable is not added.
+func TestGuardedProgramsGetCVGuarded(t *testing.T) {
+	w := newWorld(t)
+	for _, c := range []struct {
+		name, src string
+		env       []string
+		inherited bool
+		want      string
+	}{
+		{name: "guarded", src: `go build`, want: "1"},
+		{name: "guarded, caller said 0", src: `go build`, env: []string{GuardedEnv + "=0"}, want: "1"},
+		{name: "inherited sandbox", src: `go build`, inherited: true},
+		{name: "inherited, already set", src: `go build`, inherited: true, env: []string{GuardedEnv + "=1"}, want: "1"},
+	} {
+		var got []string
+		interpret(t, w, w.projA, c.src, false, func(o *Options) {
+			o.Env = append(o.Env, c.env...)
+			o.Inherited = c.inherited
+			o.Exec = func(ctx context.Context, _ []string) error {
+				got = append(got, interp.HandlerCtx(ctx).Env.Get(GuardedEnv).String())
+				return nil
+			}
+		})
+		if !slices.Equal(got, []string{c.want}) {
+			t.Errorf("%s: %s = %q, want %q", c.name, GuardedEnv, got, c.want)
+		}
 	}
 }
 
@@ -184,8 +216,10 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	if len(res.calls) != 4 {
 		t.Fatalf("calls %q", res.calls)
 	}
-	if c := res.calls[0]; !slices.Equal(c, []string{w.selfbox, "build", "-c", "release"}) {
-		t.Errorf("selfbox build was not started directly: %q", c)
+	// Started by the listed file itself. The mark safesh sets for what it
+	// guards is taken off again.
+	if c := res.calls[0]; !slices.Equal(c, []string{"/usr/bin/env", "-u", GuardedEnv, w.selfbox, "build", "-c", "release"}) {
+		t.Errorf("selfbox build was not started outside the guard: %q", c)
 	}
 	if res.calls[1][0] != SandboxExec {
 		t.Errorf("selfbox format is not on the list and must be guarded: %q", res.calls[1])
@@ -195,7 +229,7 @@ func TestNamedSelfSandboxingProgramsRunUnguardedAndLogged(t *testing.T) {
 	}
 	// Outside the guard a program gets no variable that would choose
 	// its toolchain or make it load code (finding 3).
-	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "-u", "DEVELOPER_DIR", "-u", "DYLD_INSERT_LIBRARIES", "-u", "MAKEFLAGS", w.selfbox, "build"}) {
+	if c := res.calls[3]; !slices.Equal(c, []string{"/usr/bin/env", "-u", GuardedEnv, "-u", "DEVELOPER_DIR", "-u", "DYLD_INSERT_LIBRARIES", "-u", "MAKEFLAGS", w.selfbox, "build"}) {
 		t.Errorf("selfbox build with loader variables set: %q", c)
 	}
 	unguarded := 0
