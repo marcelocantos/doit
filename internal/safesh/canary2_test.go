@@ -178,7 +178,58 @@ func TestDefaultFolderListKeepsIrreplaceableState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kept := []string{".t3/userdata", ".claude/projects", ".claude_canticode/projects", ".local/share", "Library/Developer/Xcode/Archives", ".mnemo"}
+	kept := []string{
+		".t3/userdata",
+		".t3/cleanup-evidence",
+		".claude/projects",
+		".claude/memory",
+		".claude/skills",
+		".claude/history.jsonl",
+		".claude/file-history",
+		".claude/plans",
+		".claude_canticode/projects",
+		".claude_canticode/skills",
+		".claude_canticode/file-history",
+		".claude_canticode/plans",
+		".codex/sessions",
+		".codex/archived_sessions",
+		".codex/session_index.jsonl",
+		".codex/history.jsonl",
+		".codex/dictation-history",
+		".codex/transcription-history.jsonl",
+		".codex/attachments",
+		".codex/generated_images",
+		".codex/memories",
+		".codex/skills",
+		".codex/sqlite",
+		".codex/thread_history_1.sqlite",
+		".codex/thread_history_1.sqlite-wal",
+		".codex/state_5.sqlite",
+		".codex/state_5.sqlite-wal",
+		".codex/turn_metadata_1.sqlite",
+		".codex/turn_metadata_1.sqlite-wal",
+		".codex/memories_1.sqlite",
+		".codex/memories_1.sqlite-wal",
+		".codex/goals_1.sqlite",
+		".codex/goals_1.sqlite-wal",
+		".local/state/claudia/omp-seats",
+		".local/state/opencode/prompt-history.jsonl",
+		".local/state/t3-fork-android.keystore",
+		".local/state/t3-fork-android.keystore.pass",
+		".android/debug.keystore",
+		".android/adbkey",
+		".local/state/snapshots",
+		".local/state/backup-branches",
+		".local/state/t3-upgrade-backups",
+		".local/state/sentinel-cleanup",
+		".local/state/ytt/deploy-backups",
+		".local/state/den/adoptions",
+		".local/state/launchagents-retired-20261116",
+		".local/state/supervisor-retired-20261116",
+		".local/share",
+		"Library/Developer/Xcode/Archives",
+		".mnemo",
+	}
 	profile := p.Profile(nil)
 	last := profile[strings.LastIndex(profile, "(deny file-write-unlink"):]
 	for _, rel := range kept {
@@ -199,8 +250,9 @@ func TestDefaultFolderListKeepsIrreplaceableState(t *testing.T) {
 			}
 		}
 	}
-	// What is beside them in the same state folders is still the tools'.
-	for _, rel := range []string{".local/bin/tool", ".claude/todos/x.json", ".t3/logs/a.log", "Library/Developer/Xcode/DerivedData/x"} {
+	// What is beside them in the same state folders is still the tools':
+	// cv deletes its own files in ~/.local/state, for one.
+	for _, rel := range []string{".local/bin/tool", ".claude/todos/x.json", ".t3/logs/a.log", "Library/Developer/Xcode/DerivedData/x", ".local/state/cv/jobs/1/log", ".codex/cache/x", ".codex/logs_2.sqlite", ".android/avd/x"} {
 		if r := p.CheckRemove(filepath.Join(home, rel)); r != nil {
 			t.Errorf("removing %s is refused: %s", rel, r.Why)
 		}

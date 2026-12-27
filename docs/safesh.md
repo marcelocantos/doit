@@ -87,7 +87,7 @@ nothing in them is a pattern. All paths are compared as real paths.
 | `state` | `~/.t3`, `~/.claude`, `~/.claude_canticode`, `~/.codex`, `~/.local`, caches, `/opt/homebrew` | yes | yes |
 | `projects` | `~/work`, `~/worktrees`, `~/think`, `/Volumes/Storage/worktrees`, `~/.t3/worktrees`, `~/.codex/worktrees` | yes | only inside the project the command runs in or names |
 | `write_no_remove` | `~/.t3-rescue`, `~/Library/LaunchAgents` | yes | never |
-| `never_remove` | `~/.t3/userdata`, `~/.claude/projects`, `~/.claude_canticode/projects`, `~/.local/share`, `~/Library/Developer/Xcode/Archives`, `~/.mnemo` | (as the folder it is in) | never, with everything inside and every folder above |
+| `never_remove` | T3's data, the agents' transcripts, memory and skills (`~/.t3/userdata`, `~/.claude*/projects`, `~/.codex/sessions` and more), Codex's thread databases, signing keys, backups, `~/.local/share`, Xcode's archives, `~/.mnemo`. The full list, one line each, is in `default_folders.yaml` (`safesh --default-folders`) | (as the folder it is in) | never, with everything inside and every folder above |
 | everything else | `~/.config`, `~/.ssh`, dotfiles in the home folder, `~/Library/CloudStorage` (Google Drive), the rest of home, `/Applications`, other volumes | no, without a grant | no |
 
 "Caches" in the state row are `~/.cache`, `~/Library/Caches`, `~/go`,
@@ -96,8 +96,11 @@ nothing in them is a pattern. All paths are compared as real paths.
 projects rule (`~/.t3/worktrees` inside `~/.t3`).
 
 The `never_remove` defaults are the state folders whose contents cannot
-be made again (T3's threads and settings, the agents' transcripts and
-memory, the Jevons service's data, Xcode's archives, mnemo's index). The
+be made again (T3's threads and settings, the agents' transcripts,
+memory and skills, signing keys, backups, the Jevons service's data,
+Xcode's archives, mnemo's index), and single files of that kind in
+folders whose other contents tools do delete: `~/.local/state` is not
+listed whole, because cv and others clean up there. The
 Overseer asked for them to be safe from a removal of the whole folder
 while a tool's own tidying inside still works. The mechanism cannot do
 both: to the kernel, `rm -rf` of the folder and a tool deleting its own
@@ -574,9 +577,9 @@ guarded start, about 8 ms.
 
 ## Enabling the one-worker trial (nothing here is done)
 
-The trial is gated on the security review: round 1 is answered below,
-and its re-review comes first. These steps are for whoever switches it
-on afterwards.
+The security review's third round (27 December 2026) passed safesh for
+this trial with four conditions; they and what is still open are in
+"Review round 3" below. These steps are for whoever switches it on.
 
 1. Build and place the three files in a folder no command can write:
 
@@ -666,9 +669,21 @@ on afterwards.
    - `swift build`, `test`, `run` and `package` take `--disable-sandbox`;
    - `git gc`, `prune` and `repack` do not work under the guard, and
      need not be run;
-   - nothing can be removed or renamed in `~/.t3/userdata`,
-     `~/.claude*/projects`, `~/.local/share` and Xcode's archives; a
-     tool that must, the Overseer runs outside the guard;
+   - nothing can be removed, renamed or replaced in the `never_remove`
+     folders (`safesh --explain` lists them; `~/.t3/userdata`,
+     `~/.claude*/projects`, `~/.claude*/skills`, `~/.codex/sessions` and
+     `~/.local/share` are the ones a tool may meet); a tool that must,
+     the Overseer runs outside the guard;
+   - do not run `cv -resume` on a job that is not yours: it marks that
+     job as guarded for good, and `cv -resume` with no job id resumes
+     every interrupted job;
+   - work handed to a program that is already running (the Gradle
+     daemon, simulator tests, `open`, `launchctl`, `svc restart`) runs
+     outside the guard, and nothing logs it: do not use one of these to
+     do what a refusal stopped, and check the paths yourself first;
+   - do not replace `~/.local/bin/cv`, by a build, an install target or
+     a copy: an older cv there stops this worker's jobs, and the guard
+     does not protect the file;
    - do not end a command line with `&` (the job is lost when the
      command line ends); use the harness's own background mode.
 
@@ -684,11 +699,23 @@ not start Claude and says why (exit 126).
 1. Disable or delete the `claudeSafesh` provider instance in T3. New
    threads then start on the ordinary instances; a thread already
    running on it keeps safesh until it ends, so stop that worker.
-2. That is the whole rollback: no other setting was changed. Claude's
-   own settings were touched only by the deny rules of step 5, which do
-   no harm left in place. cv needs no rollback: with no guarded worker
-   submitting, no job is marked.
-3. To remove every trace: delete `~/.config/safesh` and
+2. That ends the trial. Leave `~/.config/safesh` and the installed cv
+   as they are. The deny rules of step 5 do no harm left in place.
+3. cv goes on marking jobs, so do not delete `~/.config/safesh` while
+   the new cv is installed. That cv marks a job submitted, resumed or
+   launched from inside **any** sandbox that denies something, not only
+   safesh's: from a command under Jevons's `scripts/sandbox.py`, for
+   one, or from Codex with its own sandbox on (cv 🎯T81). The mark stays on the
+   job for good. A marked job runs through
+   `~/.config/safesh/safesh`, and with that file gone it does not start:
+   `this job was submitted from inside a sandbox, so its commands must
+   run under the guard shell, and there is none at …`. Jobs submitted
+   from outside a sandbox are not affected.
+4. To remove every trace, take cv back first: put the release before
+   the guard at every `cv` on `PATH` (`which -a cv`), restart cvd
+   (`svc restart cvd`), and check that `cv -d -- true` works. The older
+   cv knows no mark: it runs a job that carries one unguarded, on
+   resume too. Then delete `~/.config/safesh` and
    `~/.config/writ/folders.yaml` (the owner, by hand), and keep or
    delete the log in `~/Library/Logs/safesh`.
 
@@ -796,14 +823,20 @@ project, nothing in the projects folder is lost at all.
   the command neither runs in nor names is denied, because rename needs
   the removal right. Expected to be rare; the trial will say.
 - The contents of a state folder are removable whole (the folder itself
-  cannot be removed or renamed away), except the six `never_remove`
+  cannot be removed or renamed away), except the `never_remove`
   defaults. What a stray removal of the home folder still takes: the
-  rest of `~/.claude*` and `~/.t3`, `~/.codex`, `~/.local/bin`,
-  `~/.local/state`, the caches.
+  rest of `~/.claude*`, `~/.t3`, `~/.codex` and `~/.local/state`,
+  `~/.local/bin`, the caches. That includes the sign-ins
+  (`~/.codex/auth.json`), which a new sign-in makes again.
+- The `never_remove` files are listed by name. A new one of the same
+  kind (Codex's next database number, a new signing key in
+  `~/.local/state`) is not covered until it has a line.
 - The `never_remove` defaults cost the tools their own removals there:
-  a guarded program cannot delete, rename or replace a file in
-  `~/.t3/userdata`, `~/.claude*/projects`, `~/.local/share` or Xcode's
-  archives. Which guarded tools that breaks is not measured; the trial
+  a guarded program cannot delete, rename or replace a file in any
+  listed folder, among them `~/.t3/userdata`, `~/.claude*/projects`,
+  `~/.claude*/skills`, `~/.codex/sessions`, `~/.local/share` and
+  Xcode's archives. SQLite was tried on a database whose `-wal` file it
+  could not remove: it left the file, and the database was sound. Which guarded tools that breaks is not measured; the trial
   will say. Files there can still be overwritten or truncated: the
   guard is against removal, not against writing.
 - Kept git objects are kept wherever they are under a projects folder,
@@ -945,3 +978,29 @@ against the old heads (`0c4dca6`, cv `38d9b1c`) and failed there.
 | 8 | Git objects were kept per project in scope, so a command outside any project, or naming none, left other repositories' objects removable | Kept by name under every projects folder, at any depth | `TestKernelKeepsObjectsOfEveryRepositoryUnderAProjectsFolder` |
 | config | The irreplaceable state folders were removable whole | Six `never_remove` defaults. The mechanism cannot tell a removal of the folder from a removal inside it, so nothing inside is removable under the guard: the safer side, and its cost is stated | `TestDefaultFolderListKeepsIrreplaceableState` |
 | nits | A `.git` file's text chose a project command's project; removal scope widens from argument words; cv's sandbox probe missed a sandbox that allows `/private/var/db`; `<>` missing from the known gaps; grant files never deleted | The main repository must name the worktree back; the widening is by design and now stated under rule 2 and in the limits; a second probe; `<>` pinned and listed; run-out grant files are deleted by `--check` and the grant commands | `TestProjectCommandsRunUnguardedOnlyInTheirProject`, cv `TestTheClientKnowsItIsInsideASandboxThatAllowsTheProbe`, `TestKnownGapsStillDiffer`, `TestGrantFilesThatRanOutAreDeleted` |
+
+## Review round 3 (27 December 2026)
+
+Round 3 passed safesh for the one-worker trial with four conditions.
+
+| # | Condition | State |
+|---|---|---|
+| 1 | Find out who else the new cv would mark, before it is released | Tried with the new cv on its own state folder. Threads in T3 on Claude, Codex, Grok, Cursor and Antigravity run in no sandbox and are not marked. A command under Jevons's `scripts/sandbox.py` is marked, and one in Codex's own sandbox (workspace-write or read-only) is refused as guarded. None of the 11,077 cv jobs of the 30 days before came from either. The release waits for a decision: cv 🎯T81 |
+| 2 | `never_remove` misses state of the same class | Added, with a sweep for more: `default_folders.yaml` |
+| 3 | Three lines for the trial worker's brief | In step 7 of "Enabling the one-worker trial" |
+| 4 | Every `cv` on `PATH` and cvd are replaced together | Not done; after the release |
+
+Its findings, all low, are not fixed:
+
+| Finding | Target |
+|---|---|
+| A swapped substitution pipe gives status 1, the line goes on and nothing is logged; the table above says the line stops | 🎯T100 |
+| The nested shell's report descriptor survives only by how descriptors are laid out | 🎯T101 |
+| The log records only `"$@"` for cv's argv commands | 🎯T102 |
+| `InsideGuard` kept the single probe | 🎯T103 |
+| Four tests fail with `TMPDIR` under `/tmp` or on a long path | 🎯T104 |
+| A guarded `cv -resume` marks other people's jobs, and the log gives the wrong reason | cv 🎯T82 |
+| cv's baseline write follows a link at the file | cv 🎯T83 |
+| A guarded process can talk to `cvd.sock` itself | cv 🎯T84 |
+| cv's comment on a sandbox that denies only the network is wrong: such a caller is marked | cv 🎯T85 |
+| cv starts `open` by `PATH` | cv 🎯T86 |

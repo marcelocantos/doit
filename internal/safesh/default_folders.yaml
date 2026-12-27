@@ -62,10 +62,17 @@ write_no_remove:
 # folder holding several repositories and a repository's main checkout
 # are never removable without being listed.
 #
-# These are the state folders whose contents cannot be made again:
-# T3's threads and settings, the agents' transcripts and memory, the
-# Jevons service's data and the other tools' under ~/.local/share,
-# Xcode's archives, mnemo's index.
+# These are the state folders and files whose contents cannot be made
+# again: T3's threads and settings, the agents' transcripts, memory and
+# skills, signing keys, backups, the Jevons service's data and the other
+# tools' under ~/.local/share, Xcode's archives, mnemo's index.
+#
+# ~/.local/state is not listed whole: tools, cv among them, delete their
+# own files there. Nor are ~/.codex, ~/.claude and ~/.android, so a new
+# file of this kind there needs its own line. Codex puts a number in its
+# databases' names; when it moves to the next number, add that name. A
+# database's -wal file holds its latest writes, so it is listed too
+# (SQLite carries on when it cannot remove one).
 #
 # What this costs: the guard cannot tell a stray removal of the whole
 # folder from a tool tidying up inside it. To the kernel both are the
@@ -76,8 +83,61 @@ write_no_remove:
 # give that folder back to the tools that run under the guard.
 never_remove:
   - ~/.t3/userdata
+  - ~/.t3/cleanup-evidence
+  # Claude Code: transcripts, prompts, memory, skills, plans and its
+  # copies of the files it edited.
   - ~/.claude/projects
+  - ~/.claude/memory
+  - ~/.claude/skills
+  - ~/.claude/history.jsonl
+  - ~/.claude/file-history
+  - ~/.claude/plans
   - ~/.claude_canticode/projects
+  - ~/.claude_canticode/skills
+  - ~/.claude_canticode/file-history
+  - ~/.claude_canticode/plans
+  # Codex: transcripts, prompts, memory, skills, and the databases that
+  # hold and index its threads.
+  - ~/.codex/sessions
+  - ~/.codex/archived_sessions
+  - ~/.codex/session_index.jsonl
+  - ~/.codex/history.jsonl
+  - ~/.codex/dictation-history
+  - ~/.codex/transcription-history.jsonl
+  - ~/.codex/attachments
+  - ~/.codex/generated_images
+  - ~/.codex/memories
+  - ~/.codex/skills
+  - ~/.codex/sqlite
+  - ~/.codex/thread_history_1.sqlite
+  - ~/.codex/thread_history_1.sqlite-wal
+  - ~/.codex/state_5.sqlite
+  - ~/.codex/state_5.sqlite-wal
+  - ~/.codex/turn_metadata_1.sqlite
+  - ~/.codex/turn_metadata_1.sqlite-wal
+  - ~/.codex/memories_1.sqlite
+  - ~/.codex/memories_1.sqlite-wal
+  - ~/.codex/goals_1.sqlite
+  - ~/.codex/goals_1.sqlite-wal
+  # Transcripts of the agents Claudia ran, and OpenCode's prompts.
+  - ~/.local/state/claudia/omp-seats
+  - ~/.local/state/opencode/prompt-history.jsonl
+  # Signing keys, and adb's key, which every paired phone trusts.
+  - ~/.local/state/t3-fork-android.keystore
+  - ~/.local/state/t3-fork-android.keystore.pass
+  - ~/.android/debug.keystore
+  - ~/.android/adbkey
+  # Backups and what a rollback needs.
+  - ~/.local/state/snapshots
+  - ~/.local/state/backup-branches
+  - ~/.local/state/t3-upgrade-backups
+  - ~/.local/state/sentinel-cleanup
+  - ~/.local/state/ytt/deploy-backups
+  - ~/.local/state/den/adoptions
+  - ~/.local/state/launchagents-retired-20261116
+  - ~/.local/state/supervisor-retired-20261116
+  # Other data with no second copy.
   - ~/.local/share
   - ~/Library/Developer/Xcode/Archives
+  - /opt/homebrew/var/postgres
   - ~/.mnemo
