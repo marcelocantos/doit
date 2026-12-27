@@ -34,7 +34,15 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           go build -ldflags "-X main.version=$GITHUB_REF_NAME" -o doit ./cmd/doit
-          tar czf "doit-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" doit
+          FILES="doit"
+          # safesh (docs/safesh.md) guards with seatbelt, which only macOS
+          # has, so only the macOS archive carries it, with its launcher.
+          if [ "$GOOS" = darwin ]; then
+            go build -ldflags "-X main.version=$GITHUB_REF_NAME" -o safesh ./cmd/safesh
+            cp cmd/safesh/claude-safesh claude-safesh
+            FILES="doit safesh claude-safesh"
+          fi
+          tar czf "doit-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" $FILES
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}

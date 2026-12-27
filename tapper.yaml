@@ -11,8 +11,31 @@ push:
   linux_arm64: true
   skip_checksum: true
   update_readme_table: true
-install: 'bin.install "doit" => "doit"'
-test: 'system bin/"doit", "--version"'
+# safesh and its launcher are in the macOS archive only (release.yml).
+# They go into the keg and not onto PATH: a guard shell has to live in a
+# folder no guarded command can write, and Homebrew's prefix is one that
+# safesh's default folder list lets commands write. The caveat says where
+# the working copy goes. These lines fit a release whose macOS archive
+# holds safesh: do not publish the formula again for v0.9.0 or older.
+install: |-
+  bin.install "doit"
+  libexec.install "safesh", "claude-safesh" if OS.mac?
+test: |-
+  system bin/"doit", "--version"
+  system libexec/"safesh", "--default-policy" if OS.mac?
+formula_includes: |-
+  def caveats
+    return unless OS.mac?
+
+    <<~EOS
+      safesh, the guard shell for agents, and its launcher claude-safesh
+      are in #{opt_libexec} and are not on PATH. Do not run agents with
+      that copy: a guarded command can write Homebrew's folders, so it
+      could replace the shell that guards it. Install safesh into
+      ~/.config/safesh from the release itself:
+        https://github.com/marcelocantos/doit/blob/master/docs/safesh.md
+    EOS
+  end
 token:
   env: HOMEBREW_TAP_TOKEN
   op: op://Personal/GitHub Homebrew Tap PAT/token

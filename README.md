@@ -32,6 +32,11 @@ guardrails beyond the user clicking "allow". doit sits in between, providing:
 brew install marcelocantos/tap/doit
 ```
 
+On macOS the release archive, and the formula's keg, also carry `safesh`,
+a prototype guard shell for agents, and its launcher. It is not put on
+`PATH`; [docs/safesh.md](docs/safesh.md) says what it is and where it has
+to be installed to be of use.
+
 ### From source
 
 Requires Go 1.25+.

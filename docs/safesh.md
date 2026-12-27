@@ -474,7 +474,9 @@ mark on cv's branch `worker/guard-mark`; not released):
   the first and EACCES (the folder's owner refuses) for the second.
   EPERM for both is another sandbox; EACCES for the first is none.
   Only the first pair marks the job, and the job's record keeps the
-  mark. Any answer cv does not expect marks it too.
+  mark. Any answer cv does not expect marks it too. (Tried on macOS
+  27.2.1 from safesh, `sandbox.py`, `codex sandbox`, a network-only
+  profile and no sandbox.)
 - A sandbox that is not safesh's does not mark a job: Jevons's
   `scripts/sandbox.py`, Codex's own sandbox, one that denies only the
   network. Two cases follow from that and are accepted. A `sandbox.py`
@@ -597,15 +599,33 @@ The security review's third round (27 December 2026) passed safesh for
 this trial with four conditions; they and what is still open are in
 "Review round 3" below. These steps are for whoever switches it on.
 
-1. Build and place the three files in a folder no command can write:
+1. Place the three files in a folder no command can write, from the
+   doit release that carries safesh (the first after v0.9.0; set `V` to
+   its tag). The macOS archive of a release holds `doit`, `safesh` and
+   the launcher `claude-safesh`:
 
    ```sh
-   cd /Volumes/Storage/worktrees/doit-safesh
+   V=vX.Y.Z
    mkdir -p ~/.config/safesh && chmod 700 ~/.config/safesh
-   GOWORK=off go build -ldflags "-X main.version=$(git rev-parse --short HEAD)" -o ~/.config/safesh/safesh ./cmd/safesh
-   ln -s safesh ~/.config/safesh/safesh-prefix
-   cp cmd/safesh/claude-safesh ~/.config/safesh/
+   gh release download "$V" -R marcelocantos/doit \
+       -p "doit-${V#v}-darwin-arm64.tar.gz" -O - |
+     tar -xzf - -C ~/.config/safesh safesh claude-safesh
+   ln -sf safesh ~/.config/safesh/safesh-prefix
+   ~/.config/safesh/safesh --version    # must print "safesh $V"
    ```
+
+   The archive is unpacked straight into that folder, so the binary is
+   never in a folder a guarded command can write. For the same reason do
+   not copy it from Homebrew: `brew install marcelocantos/tap/doit` keeps
+   a copy in the keg (`$(brew --prefix doit)/libexec`, not on `PATH`),
+   and `/opt/homebrew` is a folder the default list lets commands write.
+   `safesh --check` warns when the binary it runs from is in such a
+   folder.
+
+   To try a commit that is not released, build it in place of the
+   download: `GOWORK=off go build -ldflags "-X main.version=$(git
+   rev-parse --short HEAD)" -o ~/.config/safesh/safesh ./cmd/safesh` in
+   a checkout, and `cp cmd/safesh/claude-safesh ~/.config/safesh/`.
 
 2. Write the two owner files:
 
