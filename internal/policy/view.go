@@ -33,6 +33,8 @@ const maxNestedParse = 4
 // arguments is treated as a command the shell may run.
 var wrappers = map[string]bool{
 	"command": true, "exec": true, "nohup": true, "nice": true, "time": true,
+	// Multicall programs: the word after them names what they run.
+	"busybox": true, "toybox": true, "coreutils": true,
 	"sudo": true, "doas": true, "env": true, "timeout": true, "stdbuf": true,
 	"setsid": true, "caffeinate": true, "ionice": true, "chrt": true,
 	"taskset": true, "builtin": true,
@@ -142,10 +144,12 @@ func setsCodeVariable(c *shell.Command) bool {
 
 // nameAliases are other names for programs the rules model: GNU's
 // g-prefixed names, as Homebrew installs findutils and coreutils (grm is
-// rm, and a g-prefixed wrapper is the wrapper).
+// rm, and a g-prefixed wrapper is the wrapper), and its gnu-prefixed ones.
 var nameAliases = map[string]string{
 	"gfind": "find", "gxargs": "xargs", "grm": "rm",
 	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf",
+	// GNU's programs where uutils has taken the plain names (Ubuntu).
+	"gnurm": "rm", "gnuenv": "env", "gnunice": "nice", "gnunohup": "nohup", "gnutimeout": "timeout", "gnustdbuf": "stdbuf",
 }
 
 // commandBase is the program a literal command name runs, for matching:

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,9 +121,14 @@ func TestProcessSubstitutionOpensOnlyThePipeItMade(t *testing.T) {
 func TestProcessSubstitutionIgnoresTheCommandsTMPDIR(t *testing.T) {
 	w := newWorld(t)
 	protected := filepath.Join(w.home, "Documents")
+	// The two sides of a substitution start at once.
+	var mu sync.Mutex
 	var seen []string
 	fake := func(ctx context.Context, args []string) error {
-		seen = append(seen, pipesUnder(w.root)...)
+		pipes := pipesUnder(w.root)
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, pipes...)
 		return nil
 	}
 	for _, src := range []string{

@@ -216,10 +216,15 @@ func TestForgedRotationIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(path); err != nil {
+	// Written beside the log and renamed over it, so it is another file
+	// while the old one still exists. Removed and written again, ext4
+	// hands the new file the old inode, and the logger (which still
+	// refuses it) sees its own log cut short instead of a new one.
+	forged := path + ".forged"
+	if err := os.WriteFile(forged, rec, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, rec, 0o600); err != nil {
+	if err := os.Rename(forged, path); err != nil {
 		t.Fatal(err)
 	}
 	mustRefuse(t, l, "archive")

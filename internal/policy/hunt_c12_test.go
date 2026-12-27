@@ -96,10 +96,15 @@ func TestRmThroughASymlinkRemovesTheTarget(t *testing.T) {
 		t.Skip("symlinks")
 	}
 	dir := t.TempDir()
+	// /etc is itself a link to /private/etc on macOS and a folder elsewhere.
+	etc, err := filepath.EvalSymlinks("/etc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, target := range map[string]string{
 		"to-usr":  "/usr",
 		"to-root": "/",
-		"to-etc":  "/private/etc",
+		"to-etc":  etc,
 	} {
 		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
@@ -153,6 +158,59 @@ func TestRmBehindASymlinkedNameIsRm(t *testing.T) {
 	}
 	if r := l1.Evaluate(&Request{Command: "./say -rf /", Cwd: dir}); r.Decision == Deny && !r.Bypassable {
 		t.Errorf("./say -rf /: permanently denied")
+	}
+}
+
+// Where rm is itself a link to a program that serves many names (Ubuntu's
+// uutils, BusyBox), following a link to it to the end loses the name. A
+// link that goes through rm is still rm.
+func TestRmThatIsItselfALinkIsStillRm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "multicall"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"bin/rm":   "multicall",                 // relative, as Ubuntu's is
+		"del":      filepath.Join(bin, "rm"),    // a link to that
+		"twice":    "del",                       // and a link to the link
+		"usrbin":   "bin",                       // a linked folder, as /bin is
+		"viadir":   "usrbin/rm",                 // reached through it
+		"say":      "bin/multicall",             // not through rm
+		"loop":     "loop",                      // ends, and is not rm
+		"dangling": filepath.Join(dir, "no/rm"), // names rm: judged as rm
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l1 := NewLevel1(nil)
+	for _, cmd := range []string{"./del -rf /", "./twice -rf /usr", "./viadir -rf /", "./bin/rm -rf /", "./dangling -rf /"} {
+		if r := l1.Evaluate(&Request{Command: cmd, Cwd: dir}); r.Decision != Deny || r.Bypassable {
+			t.Errorf("%q: %v %s", cmd, r.Decision, r.RuleID)
+		}
+	}
+	for _, cmd := range []string{"./say -rf /", "./loop -rf /"} {
+		if r := l1.Evaluate(&Request{Command: cmd, Cwd: dir}); r.Decision == Deny && !r.Bypassable {
+			t.Errorf("%q: permanently denied: %s", cmd, r.Reason)
+		}
+	}
+}
+
+// Linux spells rm other ways too: through a multicall program named as
+// such, and as gnurm where uutils has taken the plain names.
+func TestRmUnderLinuxNamesIsRm(t *testing.T) {
+	l1 := NewLevel1(nil)
+	for _, cmd := range []string{"busybox rm -rf /", "/bin/busybox rm -rf /usr", "toybox rm -rf /", "coreutils rm -rf /", "sudo busybox rm -rf /etc", "gnurm -rf /", "gnuenv rm -rf /"} {
+		if r := l1.Evaluate(&Request{Command: cmd, Cwd: t.TempDir()}); r.Decision != Deny || r.Bypassable {
+			t.Errorf("%q: %v %s", cmd, r.Decision, r.RuleID)
+		}
 	}
 }
 
