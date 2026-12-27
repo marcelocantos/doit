@@ -325,7 +325,8 @@ func (p *Policy) loadGrants(files Files, home string, now time.Time) {
 		return
 	}
 	// The owner's own files are never opened by a grant.
-	closed := []string{realPath(filepath.Dir(files.Policy)), realPath(filepath.Dir(files.Folders)), realPath(p.LogPath)}
+	closed := []string{realPath(filepath.Dir(files.Policy)), realPath(filepath.Dir(files.Folders)), realPath(p.LogPath),
+		realPath(filepath.Join(filepath.Dir(p.LogPath), lateFolder))}
 	var granted []Grant
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {

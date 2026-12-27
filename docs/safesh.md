@@ -218,12 +218,31 @@ a shell that is not under safesh. That writes one file in
 `~/.config/safesh/grants/` and one `grant` line in the log. From then
 until its time, every safesh on the machine treats the path as a
 `write_no_remove` folder, or with `--remove` as a state folder (what is
-inside may be removed; the path itself never). Each `run` line in the
-log lists the granted paths in force, and `safesh --explain` shows
-them. A grant runs out by the clock. Its file is deleted the next time
-`safesh --check`, `--grants`, `--grant` or `--revoke` runs outside the
-guard (the launcher runs `--check` at each session start), with one
-`grant` line in the log; a command never deletes one.
+inside may be removed; the path itself never). That includes a safesh
+already running a line: before each judgement it reads the owner's files
+again if a grant it holds has reached its time, or `folders.yaml`,
+`policy.yaml`, the grants folder or a grant file has changed. If they
+then cannot be loaded, everything further is refused. Each `run` line in
+the log lists the granted paths in force when the line started, and
+`safesh --explain` shows them. A grant runs out by the clock. Its file
+is deleted the next time `safesh --check`, `--grants`, `--grant` or
+`--revoke` runs outside the guard (the launcher runs `--check` at each
+session start), with one `grant` line in the log; a command never
+deletes one.
+
+**What the end of a grant does not reach.** A program already running
+keeps the kernel profile it was started with until it exits. That is
+inherent to `sandbox-exec`: a profile cannot be changed from outside. So
+after a grant runs out or is revoked, a program started under it (a
+server, a `python3` loop, `dd`) can still write there, while every new
+program and every new judgement of safesh's own is refused: a
+redirection, a builtin writing through a redirection still open (`done >
+file`), a program started by a loop from an earlier line. To cut off a
+running program, stop it; the log's `left-running` lines name the
+processes to look under.
+
+How an agent asks: a refused write tells it to say which path, for how
+long and why. The worker reports that to the Overseer, who decides.
 
 How an agent asks: a refused write tells it to say which path, for how
 long and why. The worker reports that to the Overseer, who decides.
@@ -244,7 +263,9 @@ Why an agent cannot take one:
 Seen for real with a test build: a command asking for its own grant, and
 a copy of the binary doing the same, both got 126 and wrote nothing; an
 outside grant let `touch` create a file in a canary folder and still
-refused its removal; after `--revoke` the write failed again.
+refused its removal; after `--revoke` a new write failed again, and so
+did the next write of each loop an earlier line had left running
+(`outlive_test.go`).
 
 What it trusts: whoever can write `~/.config/safesh/grants` can grant.
 That is every process not under safesh, and Claude Code's Edit and Write
@@ -310,7 +331,8 @@ Three rules the review took off the defaults, and why they stay off:
   needs no rule: `swift build --disable-sandbox` (and test, run,
   package) runs inside the guard. Seen on 27 December: without the flag
   `sandbox_apply: Operation not permitted`; with it, a package built and
-  ran under a write guard. The failure note says so.
+  ran under a write guard. The failure note says so, where the output is
+  a file safesh can read back (see "What an agent sees").
 - `~/.local/bin/codex` is in a folder commands may write.
 
 The rule for anything the owner does list: never trust a program, or a
@@ -416,9 +438,20 @@ read as a refusal, so the worst it can do is stop its own command line
 with 126.
 
 A refusal in work the line left running, after its status was given,
-cannot change that status. It is printed on safesh's standard error,
-says so, is logged, and stops everything the line left running. A job
-that ends within 100 ms of the line is still part of the status.
+cannot change that status, and there may be nobody left to tell: the
+second process has often let go of the standard streams by then, and the
+harness has stopped reading. It is logged, stops everything the line
+left running, and is kept in a file of the session's own beside the log
+(`safesh-late/<session>.jsonl`, outside every writable folder). The
+session's next command line says it, once, on standard error before
+anything else, naming the earlier command and its folder; a line still
+running when the refusal arrives (from a job inside a nested `bash -c`
+that had already returned) says it as it ends. The session is
+`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `CURSOR_TRACE_ID`;
+with none, the next such command line of any session says it. Only an
+agent's command line takes these: not a hook or MCP server started
+through the prefix, nor a shell a command started. A job that ends
+within 100 ms of the line is still part of the status.
 
 A kernel denial reaches the agent as the program's own "Operation not
 permitted". safesh cannot see which call was denied. A cheaper way than
@@ -485,15 +518,33 @@ the harness waits for, exits with that status at once. So:
 - A pipe of a substitution that is moved or replaced while it is being
   opened cannot be waited for. safesh says so, ends with status 1 and
   stops waiting for anything left running.
+- The log has a `left-running` line, with the second process's ID, when
+  a status is given with work still going, and a `finished` line, with
+  the programs started in all, when that process ends. One that was
+  killed leaves no `finished` line.
+- Work left running is judged by the policy in force at each step, not
+  the one the line started with; see "Grants".
 - `coproc` is refused before anything runs (status 2): the library has
   none, and used to run the rest of the line without it.
+
+`$!` is a process ID where the job is one program, or a pipeline ending
+in one (`server >log 2>&1 &`, `a | tee f &`, `nohup server &`): safesh
+starts that program itself, and `kill`, `wait`, `ps` and a later command
+line take the number as in bash. A job of shell code (a loop, a `{ }` or
+`( )` group, `a && b &`, a function) has no process of its own, and its
+`$!` is a job name (`g1`), which `kill` and `wait` take within that
+line. So is `$!` inside `eval`, `source` or a trap string, where safesh
+did not rewrite it. `kill` with process IDs is `/bin/kill`; with job
+names or `%1` it is the builtin; with both, each gets its own.
 
 ## Log
 
 JSON lines in the policy's `log` file (`~/Library/Logs/safesh/safesh.jsonl`),
 which must lie outside every writable folder. One `run` line per command
 (folder, command, exit status, milliseconds, programs started, harness),
-plus `refused` (path, reason, arguments), `unguarded` (arguments, the
+written when the status is given, so it counts only what had started by
+then; `left-running` and `finished` for work that went on after it; plus
+`refused` (path, reason, arguments), `unguarded` (arguments, the
 program file, reason), `passthrough` (command, reason), `inherited` (the
 shell was itself inside a sandbox and applied no guard of its own, once
 a run), `grant` and `check` (what `--check` found, which the launcher
@@ -789,8 +840,14 @@ it up again or move it to a later release.
    - do not replace `~/.local/bin/cv`, by a build, an install target or
      a copy: an older cv there stops this worker's jobs, and the guard
      does not protect the file;
-   - do not keep a process ID from `$!` for a later command line: it is
-     not one (see "Compatibility"); find the process with `pgrep`.
+   - `$!` is a process ID only where the job is one program; for a loop
+     or a group it is a job name that no later command line knows (see
+     "What a line leaves running");
+   - a failed program whose output went into a pipe (`2>&1 | tail`) or
+     to `/dev/null` gets no note about the write guard: "Operation not
+     permitted" is then the only sign of it;
+   - a grant that runs out or is revoked does not reach a program already
+     running; stop it.
 
 8. Watch `~/Library/Logs/safesh/safesh.jsonl`: `refused`, `unguarded`,
    `inherited` and `grant` lines, and exit statuses that differ from
@@ -854,10 +911,10 @@ which the interpreter's builtin rejects (handed to `/usr/bin/printf`).
 What a line leaves running is compared through the real binary instead
 (`line_test.go`; see "What a line leaves running").
 
-Gaps seen on 27 December and not fixed: `$!` expands to the library's
-own job name (`g1`), not a process ID, and the builtin `kill` takes only
-such names, so `kill 12345` and `kill $(lsof -ti :8080)` fail with "no
-such job" (`/bin/kill` and `pkill` work). `coproc` is refused.
+Gaps seen on 27 December and since fixed: `$!` expanded to the library's
+own job name (`g1`), not a process ID, and the builtin `kill` took only
+such names (see "What a line leaves running"). `coproc` is still
+refused.
 
 Known gaps, pinned by `TestKnownGapsStillDiffer`: `PIPESTATUS`, file
 descriptors above 2, and the read-write redirect `<>` (the interpreter
@@ -972,6 +1029,8 @@ project, nothing in the projects folder is lost at all.
   path can change between that and the program's use of it. The kernel
   guard judges at the moment of use. The interpreter's own writes have
   no such gap (rule 1).
+- The end of a grant, or any change to the owner's files, does not reach
+  a program already running: its kernel profile is fixed until it exits.
 - A cv job is guarded only when the `cv` client marks it, and cv's own
   registry and binary are writable under the guard; see "cv jobs".
 - Work handed to a process that is already running leaves the guard,
@@ -1037,6 +1096,11 @@ project, nothing in the projects folder is lost at all.
   is finished, a substitution's output is there when the line returns,
   servers do not hold the line, loops into closed pipes end, and killing
   the first process stops the line. Skips inside a sandbox.
+- `cmd/safesh/outlive_test.go`: the real binary: loops from an earlier
+  line are refused once their grant runs out or is revoked, or the policy
+  stops loading; a late refusal is said by the session's next line; work
+  left running is logged; `$!`, `kill` and `wait` with process IDs. All
+  failed on `13f0ec8`. Skips inside a sandbox.
 - `PIPESTATUS`: accepted for the trial. `docs/safesh-pipestatus-patch.md`
   is the local note on the library change; nothing was sent upstream.
 

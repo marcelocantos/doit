@@ -233,7 +233,11 @@ func (s *shell) procSubst(ctx context.Context, op syntax.ProcOperator) (*interp.
 		return nil, fmt.Errorf("safesh: process substitution %v is not supported", op)
 	}
 	sc := &s.scratch
-	name, path, dir, err := sc.pipe(s.o.Policy)
+	pol, ok := s.policy(interp.HandlerCtx(ctx).Dir)
+	if !ok {
+		return nil, errRefused
+	}
+	name, path, dir, err := sc.pipe(pol)
 	if err != nil {
 		// The library prints this and would run the command with the
 		// word missing. A command line that cannot be run as written is

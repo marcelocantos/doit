@@ -801,3 +801,7 @@ func (p *Policy) PassThroughFor(command string) *PassThrough {
 // The policy file may not list a pass-through command that ends this
 // way, so no wrapped command can equal a listed one.
 var wrapperTail = regexp.MustCompile(`pwd -P >\|? ?\S+\s*$`)
+
+// Wrapped reports whether a command is an agent's, inside the wrapper
+// Claude Code puts around one.
+func Wrapped(command string) bool { return wrapperTail.MatchString(command) }

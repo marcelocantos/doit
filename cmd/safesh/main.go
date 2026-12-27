@@ -183,7 +183,7 @@ func run(argv []string) int {
 		files = safesh.Files{Folders: filepath.Join(filesRoot, "folders.yaml"), Policy: filepath.Join(filesRoot, "policy.yaml"),
 			Grants: filepath.Join(filesRoot, "grants")}
 	}
-	policy, err := safesh.Load(files, home, time.Now())
+	watch, policy, err := safesh.NewWatch(files, home, time.Now)
 	if err != nil {
 		// No policy, no shell: a weaker one is never put in its place.
 		return refused(fmt.Sprintf("safesh: REFUSED, nothing was run: the owner's policy files cannot be used.\n"+
@@ -200,8 +200,8 @@ func run(argv []string) int {
 	self, _ := os.Executable()
 	self = safesh.RealPath(self)
 	o := safesh.Options{
-		Policy: policy,
-		Dir:    dir, Env: os.Environ(),
+		Policy: policy, Watch: watch,
+		Dir: dir, Env: os.Environ(),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Self:      self,
 		Inherited: insideGuard(),
@@ -211,6 +211,7 @@ func run(argv []string) int {
 
 	var src string
 	haveSrc := false
+	prefixed := false
 	if !nested && filepath.Base(argv[0]) == safesh.PrefixName {
 		args = append([]string{"--prefix"}, args...)
 	}
@@ -269,6 +270,7 @@ func run(argv []string) int {
 				return 2
 			}
 			src, haveSrc, args = args[1], true, nil
+			prefixed = true
 			// A harness command the owner listed, whole. Never for a
 			// shell a command started: see safesh.NestedFlag.
 			if rule := policy.PassThroughFor(src); rule != nil && !nested {
@@ -336,6 +338,13 @@ script:
 		}
 		src = strings.TrimPrefix(string(data), "\ufeff")
 	}
+
+	// Refusals that came after earlier lines returned are told to an
+	// agent's command line, not to a hook or an MCP server, which the
+	// harness starts through the prefix too and whose words the agent
+	// never reads; nor to a shell a command started, whose standard
+	// error that command may throw away.
+	o.TellLate = !nested && (!prefixed || safesh.Wrapped(src))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
@@ -456,6 +465,8 @@ func grant(revoke bool, args []string, files safesh.Files, home string, policy *
 			fmt.Fprintln(os.Stderr, "safesh: no grant in force for", *path)
 			return 1
 		}
+		fmt.Println("New programs and new redirections are refused from now. A program already running keeps the kernel\n" +
+			"profile it started with until it exits (sandbox-exec cannot change it): stop it if it must not write.")
 		return 0
 	}
 	if *reason == "" || *by == "" || *minutes <= 0 {

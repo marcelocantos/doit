@@ -140,9 +140,17 @@ func (s *shell) startNested(ctx context.Context, next interp.ExecHandlerFunc, se
 // The outermost shell says it on its own standard error, not the
 // command's, which the command line may have sent to /dev/null. A
 // nested shell hands it to the shell that started it instead.
+//
+// After the status has been given neither may be read by anyone (the
+// streams may point at nothing, and the shell that started a nested one
+// has read its channel for the last time), so it is kept for the
+// session's next command line too.
 func (s *shell) deliver(message string) {
-	s.refusals.Add(1)
 	s.mu.Lock()
+	s.refusals.Add(1)
+	if s.ended.Load() {
+		s.leaveNotice(message)
+	}
 	if !SendRefusal(s.o.Report, message) {
 		after := "  safesh stopped this command line here: the rest of it did not run.\n"
 		if s.ended.Load() {

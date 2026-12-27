@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 	"mvdan.cc/sh/v3/syntax"
@@ -68,6 +69,12 @@ type Options struct {
 	// returns. quiet says none of that will write to the standard
 	// streams of this process. See async.go.
 	LineDone func(status int, quiet bool)
+	// Watch, when set, gives each judgement the policy in force at that
+	// moment; Policy is the one in force at the start. See watch.go.
+	Watch *Watch
+	// TellLate says the refusals that came after earlier command lines
+	// of this session had returned. See late.go.
+	TellLate bool
 }
 
 type shell struct {
@@ -98,7 +105,18 @@ type shell struct {
 
 	mu    sync.Mutex
 	hints []string // paths a failed program named that its guard denies
+	// held is each file safesh has opened for writing, by what it is,
+	// with the path that was judged. A redirection stays open after the
+	// policy that allowed it has gone; see recheckHeld.
+	held map[fileID]string
+
+	// What a command line with background jobs needs; see jobs.go.
+	funcs    map[string]bool
+	slots    map[uint]*jobSlot
+	jobOfPID map[string]string
 }
+
+type fileID struct{ dev, ino uint64 }
 
 // PrefixName is the name safesh takes the form of
 // CLAUDE_CODE_SHELL_PREFIX under: its one argument is the command.
@@ -134,7 +152,15 @@ func Run(ctx context.Context, src string, o Options) int {
 	}
 	start := time.Now()
 	s := &shell{o: o, command: src, stranded: make(chan struct{})}
-	status, rest := s.run(ctx, src)
+	s.tellNotices()
+	status, rest, running := s.run(ctx, src)
+	// A refusal from here on cannot change the status.
+	s.mu.Lock()
+	s.ended.Store(true)
+	if s.refusals.Load() > 0 {
+		status = RefusedStatus
+	}
+	s.mu.Unlock()
 	ms := time.Since(start).Milliseconds()
 	var grants []string
 	for _, g := range o.Policy.Grants {
@@ -145,12 +171,96 @@ func Run(ctx context.Context, src string, o Options) int {
 	if status != 0 && s.denied.Load() && s.refusals.Load() == 0 && !o.Quiet && !o.Inherited {
 		fmt.Fprint(o.Stderr, s.failureNote())
 	}
-	s.ended.Store(true)
+	s.tellNotices()
+	// The run line counts what had started by the status; what is left
+	// may start more, so its end is logged too.
+	left := o.LineDone != nil && running()
+	if left {
+		o.Log.Append(Event{Kind: "left-running", Dir: o.Dir, Command: src,
+			Started: int(s.started.Load()), Harness: harness(o.Env)})
+	}
 	if o.LineDone != nil {
 		o.LineDone(status, s.quiet && s.writers.Load() == 0)
 	}
 	rest()
+	if left {
+		ms := time.Since(start).Milliseconds()
+		o.Log.Append(Event{Kind: "finished", Dir: o.Dir, Command: src, Millis: &ms,
+			Started: int(s.started.Load()), Harness: harness(o.Env)})
+	}
 	return status
+}
+
+// policy is the policy to judge by now. With none that can be used, the
+// judgement is a refusal, which this has already made.
+func (s *shell) policy(dir string) (*Policy, bool) {
+	if s.o.Watch == nil {
+		return s.o.Policy, true
+	}
+	pol, err := s.o.Watch.Current()
+	if err != nil {
+		s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Op: "policy", Why: err.Error(), Harness: harness(s.o.Env)})
+		s.deliver(fmt.Sprintf("safesh: REFUSED: the owner's policy files changed and cannot be used now, so nothing more is allowed.\n"+
+			"  %v\n  Do not retry; tell the owner.\n", err))
+		return nil, false
+	}
+	return pol, true
+}
+
+// recheckHeld judges again the output streams that are files safesh
+// opened, before something writes through them: the policy that allowed
+// the redirection may be gone, and a loop writes through one for as long
+// as it runs. It costs nothing until safesh has opened a file.
+func (s *shell) recheckHeld(ctx context.Context) bool {
+	s.mu.Lock()
+	n := len(s.held)
+	s.mu.Unlock()
+	if s.o.Watch == nil || n == 0 {
+		return true
+	}
+	hc := interp.HandlerCtx(ctx)
+	pol, ok := s.policy(hc.Dir)
+	if !ok {
+		return false
+	}
+	if pol == s.o.Policy {
+		return true // nothing has changed since the start
+	}
+	for _, stream := range []io.Writer{hc.Stdout, hc.Stderr} {
+		f, ok := stream.(*os.File)
+		if !ok {
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Fstat(int(f.Fd()), &st) != nil {
+			continue
+		}
+		s.mu.Lock()
+		path, held := s.held[fileID{uint64(st.Dev), uint64(st.Ino)}]
+		s.mu.Unlock()
+		if !held {
+			continue
+		}
+		if r := pol.CheckWrite(path); r != nil {
+			s.refuse(hc.Dir, r, "write through an open redirection to "+path, nil)
+			return false
+		}
+	}
+	return true
+}
+
+// hold records a file opened for writing, under the path judged.
+func (s *shell) hold(f *os.File, path string) {
+	var st unix.Stat_t
+	if s.o.Watch == nil || unix.Fstat(int(f.Fd()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held == nil {
+		s.held = map[fileID]string{}
+	}
+	s.held[fileID{uint64(st.Dev), uint64(st.Ino)}] = path
 }
 
 // failureNote is the line added after a guarded program fails saying the
@@ -180,8 +290,7 @@ func (s *shell) failureNote() string {
 
 // hint records, for a guarded program the kernel refused, each path it
 // was given that its guard denies writing or removing.
-func (s *shell) hint(dir string, args, scope []string) {
-	pol := s.o.Policy
+func (s *shell) hint(pol *Policy, dir string, args, scope []string) {
 	for _, a := range args[min(1, len(args)):] {
 		if _, v, ok := strings.Cut(a, "="); ok && strings.HasPrefix(a, "-") {
 			a = v
@@ -220,9 +329,10 @@ func present(path string) bool {
 	return err == nil
 }
 
-func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
+func (s *shell) run(ctx context.Context, src string) (status int, rest func(), running func() bool) {
 	o := s.o
 	rest = func() {}
+	running = func() bool { return false }
 	parse := func(src string) (*syntax.File, error) {
 		return syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(src), o.Name)
 	}
@@ -237,14 +347,14 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 	if err != nil {
 		fmt.Fprintf(o.Stderr, "safesh: syntax error: %v\n"+
 			"  safesh reads bash syntax. Rewrite the command in plain bash; zsh-only forms are not accepted.\n", err)
-		return 2, rest
+		return 2, rest, running
 	}
 	// The interpreter has no coprocesses, and would run the line without
 	// the one it was written around.
 	if coproc := s.scan(file); coproc != nil {
 		fmt.Fprintf(o.Stderr, "safesh: line %d: coproc is not supported, so nothing was run.\n"+
 			"  Use a pipeline, or a background job that reads and writes files.\n", coproc.Pos().Line())
-		return 2, rest
+		return 2, rest, running
 	}
 	// The interpreter has no noclobber, so ">|" (which Claude Code's
 	// wrapper uses) is plain ">".
@@ -254,6 +364,7 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 		}
 		return true
 	})
+	s.rewriteJobs(file)
 	// Not inside an inherited sandbox: safesh guards nothing there, and
 	// only its own guard marks a job.
 	env := o.Env
@@ -273,7 +384,7 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 	r, err := interp.New(opts...)
 	if err != nil {
 		fmt.Fprintf(o.Stderr, "safesh: %v\n", err)
-		return 2, rest
+		return 2, rest, running
 	}
 	// Cancelled by a refusal or by the caller's ctx. Both stop what the
 	// line left running; the end of the line does not.
@@ -295,6 +406,15 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 		s.scratch.finish()
 		s.stop()
 	}
+	running = func() bool {
+		select {
+		case <-background:
+		case <-s.stranded:
+		default:
+			return true
+		}
+		return false
+	}
 	if o.LineDone == nil {
 		wait()
 	} else {
@@ -306,16 +426,16 @@ func (s *shell) run(ctx context.Context, src string) (status int, rest func()) {
 	// subshell, a substitution or a background job the interpreter would
 	// otherwise carry on, or report the status of something else.
 	case s.refusals.Load() > 0 || errors.Is(err, errRefused):
-		return RefusedStatus, rest
+		return RefusedStatus, rest, running
 	case s.broken.Load():
-		return 1, rest
+		return 1, rest, running
 	case err == nil:
-		return 0, rest
+		return 0, rest, running
 	case errors.As(err, &exit):
-		return int(exit), rest
+		return int(exit), rest, running
 	default:
 		fmt.Fprintf(o.Stderr, "safesh: %v\n", err)
-		return 1, rest
+		return 1, rest, running
 	}
 }
 
@@ -325,6 +445,34 @@ var printfPrecision = regexp.MustCompile(`%[-+ 0#]*[0-9*]*\.[0-9*]*[a-zA-Z]`)
 
 // call sees every simple command, builtins included, after expansion.
 func (s *shell) call(ctx context.Context, args []string) ([]string, error) {
+	pos := interp.HandlerCtx(ctx).Pos
+	if args[0] == jobCommand && len(args) == 3 {
+		return []string{"echo", s.jobPID(ctx, args[1], args[2])}, nil
+	}
+	// Every command, builtin or program, may write through what it was
+	// given, so each is judged again first.
+	if !s.recheckHeld(ctx) {
+		return nil, errRefused
+	}
+	args, err := s.builtin(ctx, args)
+	// A job's "program" that turns out to be a builtin or a function
+	// starts no process, unless it is one that goes on to start one.
+	if report := s.reporter(pos); report != nil && err == nil {
+		switch name := args[0]; {
+		case name == "command" || name == "exec":
+		case s.funcs[name] || interp.IsBuiltin(name):
+			report(0)
+		}
+	}
+	return args, err
+}
+
+// builtin changes the simple commands the library's builtins would not
+// do as bash does, or would not do at all.
+func (s *shell) builtin(ctx context.Context, args []string) ([]string, error) {
+	if len(args) > 1 && (args[0] == "command" || args[0] == "builtin") && args[1] == "kill" {
+		args = args[1:]
+	}
 	switch args[0] {
 	case "echo", "printf":
 		// As SIGPIPE would end the subshell; see readerGone.
@@ -338,9 +486,15 @@ func (s *shell) call(ctx context.Context, args []string) ([]string, error) {
 		if len(args) > 1 && args[1] != "-v" && printfPrecision.MatchString(args[1]) {
 			return append([]string{"/usr/bin/printf"}, args[1:]...), nil
 		}
-	case "kill", "umask", "ulimit", "disown":
-		if s.o.DryRun {
+	case "kill", "umask", "ulimit", "disown", "wait":
+		if s.o.DryRun && args[0] != "wait" {
 			return []string{":"}, nil
+		}
+		switch {
+		case args[0] == "kill" && !s.funcs["kill"]:
+			return killArgs(args), nil
+		case args[0] == "wait" || args[0] == "disown":
+			return s.jobArgs(args), nil
 		}
 	}
 	return args, nil
@@ -351,9 +505,31 @@ func (s *shell) call(ctx context.Context, args []string) ([]string, error) {
 // happened. The message goes to safesh's own standard error, not the
 // command's, which the command line may have sent to /dev/null.
 func (s *shell) refuse(dir string, r *Refusal, what string, argv []string) {
+	if g := s.lostGrant(r.Path); g != "" {
+		r.Why = "The grant of " + g + " that was in force when this command line started has run out or been taken back. " + r.Why
+	}
 	s.o.Log.Append(Event{Kind: "refused", Dir: dir, Command: s.command, Argv: argv,
 		Op: r.Op, Path: r.Path, Why: r.Why, Harness: harness(s.o.Env)})
 	s.deliver(r.Message(what))
+}
+
+// lostGrant is the granted path that held path when the command line
+// started and has no grant now, or "". An agent told only the ordinary
+// rule would read it as one it never met.
+func (s *shell) lostGrant(path string) string {
+	if s.o.Watch == nil {
+		return ""
+	}
+	now, err := s.o.Watch.Current()
+	if err != nil || now == s.o.Policy {
+		return ""
+	}
+	for _, g := range s.o.Policy.Grants {
+		if within(g.Path, path) && !slices.ContainsFunc(now.Grants, func(h Grant) bool { return h.File == g.File }) {
+			return g.Path
+		}
+	}
+	return ""
 }
 
 const writeFlags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREATE | os.O_TRUNC
@@ -379,7 +555,11 @@ func (s *shell) open(ctx context.Context, path string, flag int, perm os.FileMod
 		return os.OpenFile(path, flag, perm)
 	}
 	real := absPath(hc.Dir, path)
-	if r := s.o.Policy.CheckWrite(real); r != nil {
+	pol, ok := s.policy(hc.Dir)
+	if !ok {
+		return nil, errRefused
+	}
+	if r := pol.CheckWrite(real); r != nil {
 		s.refuse(hc.Dir, r, "> "+path, nil)
 		return nil, errRefused
 	}
@@ -390,14 +570,21 @@ func (s *shell) open(ctx context.Context, path string, flag int, perm os.FileMod
 	if err != nil {
 		return nil, err
 	}
-	if got, ok := openedPath(f, real); !ok {
+	got, ok := openedPath(f, real)
+	if !ok {
 		f.Close()
 		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("safesh cannot tell which file this opened, so it was not written")}
-	} else if r := s.o.Policy.CheckWrite(got); r != nil {
+	}
+	if pol, ok = s.policy(hc.Dir); !ok {
+		f.Close()
+		return nil, errRefused
+	}
+	if r := pol.CheckWrite(got); r != nil {
 		f.Close()
 		s.refuse(hc.Dir, r, "> "+path, nil)
 		return nil, errRefused
 	}
+	s.hold(f, got)
 	if flag&os.O_TRUNC != 0 {
 		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
 			if err := f.Truncate(0); err != nil {
@@ -426,10 +613,22 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	}
 	return func(ctx context.Context, args []string) error {
 		hc := interp.HandlerCtx(ctx)
+		// Where this program is a background job's, its process ID is
+		// wanted; every way out that starts none says so.
+		next := next
+		if report := s.reporter(hc.Pos); report != nil {
+			defer report(0)
+			if s.o.Exec == nil {
+				next = startReporting(next, report)
+			}
+		}
 		if s.refusals.Load() > 0 {
 			return errRefused
 		}
-		pol := s.o.Policy
+		pol, ok := s.policy(hc.Dir)
+		if !ok {
+			return errRefused
+		}
 		if r := pol.CheckArgv(hc.Dir, args); r != nil {
 			s.refuse(hc.Dir, r, strings.Join(args, " "), args)
 			return errRefused
@@ -481,7 +680,7 @@ func (s *shell) exec(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		err = next(ctx, guarded)
 		if err != nil && output.sayRefused() {
 			s.denied.Store(true)
-			s.hint(hc.Dir, args, scope)
+			s.hint(pol, hc.Dir, args, scope)
 		}
 		return err
 	}

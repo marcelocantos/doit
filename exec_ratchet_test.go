@@ -100,13 +100,22 @@ var realExecution = map[string]string{
 	"cmd/safesh/line_test.go:TestWhatALineLeavesRunningIsFinished":                 "touch, sleep, cat, tee, tail and head through the test build, in the canary folder",
 	"cmd/safesh/line_test.go:TestALoopIntoAClosedPipeEnds":                         "head through the test build, in the canary folder",
 	"cmd/safesh/line_test.go:TestTheSecondProcessIsTheFirstsOwn":                   "touch and sleep through the test build; the refused write is aimed inside the test's temporary folder",
+	"cmd/safesh/outlive_test.go:startLoops":                                        "loops of touch and sleep through the test build, writing only into temporary folders the test made and granted",
+	"cmd/safesh/outlive_test.go:TestARunningJobLosesAGrantThatRunsOut":             "go build of the test binary, then startLoops",
+	"cmd/safesh/outlive_test.go:TestARunningJobLosesAGrantThatIsRevoked":           "go build of the test binary, startLoops, and its --revoke on the test's own grant files",
+	"cmd/safesh/outlive_test.go:TestAPolicyThatStopsLoadingRefusesTheRest":         "a sleep loop through the test build, in the canary folder",
+	"cmd/safesh/outlive_test.go:runIn":                                             "the test build, output to a file in the canary folder",
+	"cmd/safesh/outlive_test.go:TestALateRefusalIsSaidByTheSessionsNextLine":       "echo and sleep through the test build; each refused write is aimed inside the test's temporary folder",
+	"cmd/safesh/outlive_test.go:TestWorkLeftRunningIsLogged":                       "true and sleep through the test build, in the canary folder",
+	"cmd/safesh/outlive_test.go:running":                                           "ps, reading one process the test's own line started",
+	"cmd/safesh/outlive_test.go:TestBangIsAProcessIDAndKillTakesOne":               "sleep, cat, nohup, true and false through the test build, in the canary folder; kill is given only process IDs the test's own lines started",
 	"internal/safesh/bash_test.go:TestAgentShellMatchesBash":                       "a fixed table of scripts over harmless programs, under bash and inside the guard",
 	"internal/safesh/bash_test.go:TestKnownGapsStillDiffer":                        "builtins only; guardedOnly with no program allowed",
 }
 
 // execHelpers start whatever their caller passes, so a call to one counts
 // as starting a process.
-var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper", "newRig", "runPrefix", "runToFile"}
+var execHelpers = []string{"runExternal", "gitIn", "divergedClone", "runThroughGate", "runThroughShell", "probeAppend", "guardedOnly", "wipeHelper", "newRig", "runPrefix", "runToFile", "runIn", "running", "startLoops"}
 
 // containedHelpers may be called freely: they cannot reach the machine.
 var containedHelpers = []string{"syntaxOK", "traceErr"}
